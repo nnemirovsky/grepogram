@@ -96,6 +96,7 @@ from pathlib import Path
 from types import FrameType, TracebackType
 from typing import Any, TextIO, TypedDict
 
+import anyio
 import uvicorn
 from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.fastmcp import Context, FastMCP
@@ -756,9 +757,9 @@ def guarded_async[**P](
 
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
-        with stdout_to_stderr, _reporting_progress():
+        with stdout_to_stderr:
             try:
-                return await fn(*args, **kwargs)
+                return await _reporting_progress(functools.partial(fn, *args, **kwargs))
             except TOOL_ERRORS as exc:
                 return tool_failure(fn.__name__, exc)
 
@@ -768,20 +769,21 @@ def guarded_async[**P](
 # --- progress --------------------------------------------------------------------------------
 
 
-@contextmanager
-def _reporting_progress() -> Iterator[None]:
-    """Tell the client the call is alive every :data:`PROGRESS_EVERY_S` while the block runs, if
-    it sent a progress token. A notification says how long the call has run and nothing about it:
-    no query, chat or message text."""
+async def _reporting_progress[T](call: Callable[[], Awaitable[T]]) -> T:
+    """``await call()``, telling the client it is alive every :data:`PROGRESS_EVERY_S` meanwhile,
+    if it sent a progress token. A notification says how long the call has run and nothing about
+    it: no query, chat or message text.
+
+    The notifications run in a task group inside the request's cancel scope, so a cancellation
+    ends them at once, while ``call`` may still be waiting for its thread and the client has
+    already been answered."""
     try:
         request = request_ctx.get()
     except LookupError:  # a tool called directly, outside any request
-        yield
-        return
+        return await call()
     token = None if request.meta is None else request.meta.progressToken
     if token is None:
-        yield
-        return
+        return await call()
     session, request_id = request.session, str(request.request_id)
 
     async def beat() -> None:
@@ -797,11 +799,18 @@ def _reporting_progress() -> Iterator[None]:
                 log.debug("progress not sent: %s", type(exc).__name__)
                 return
 
-    task = asyncio.create_task(beat())
-    try:
-        yield
-    finally:
-        task.cancel()
+    results: list[T] = []
+    failure: BaseException | None = None
+    async with anyio.create_task_group() as group:
+        group.start_soon(beat)
+        try:
+            results.append(await call())
+        except BaseException as exc:  # raised outside the group, which would wrap it
+            failure = exc
+        group.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    return results[0]
 
 
 # --- tools -----------------------------------------------------------------------------------

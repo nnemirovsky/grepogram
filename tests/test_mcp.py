@@ -28,6 +28,7 @@ import uvicorn
 from mcp import types as mcp_types
 from mcp.server.elicitation import AcceptedElicitation, CancelledElicitation, DeclinedElicitation
 from mcp.server.fastmcp import FastMCP
+from mcp.server.session import ServerSession
 from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_connected_server_and_client_session
 from sse_starlette.sse import EventSourceResponse
@@ -3734,6 +3735,48 @@ async def test_a_slow_call_over_stdio_reports_progress(
         await seen.wait()
         release.set()
         assert not (await call).isError
+
+
+async def test_progress_stops_once_a_call_over_stdio_is_cancelled(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cancel is answered at once while the tool still waits for its thread: nothing may
+    report progress for that request any more."""
+    monkeypatch.setattr(tools, "PROGRESS_EVERY_S", 0.02)
+    started, release, log = _held(monkeypatch, retrieval, "thread")
+    sent: list[float] = []
+
+    async def record(self: ServerSession, token: object, progress: float, **kwargs: Any) -> None:
+        sent.append(progress)
+
+    monkeypatch.setattr(ServerSession, "send_progress_notification", record)
+
+    async def ignore(progress: float, total: float | None, message: str | None) -> None:
+        pass
+
+    server = tools.build_server()
+    async with asyncio.timeout(30), create_connected_server_and_client_session(server) as client:
+        call = asyncio.create_task(
+            client.call_tool("thread", {"chat_id": ARG, "msg_id": 5}, progress_callback=ignore)
+        )
+        await _until(started)
+        while not sent:
+            await asyncio.sleep(0.01)
+        await client.send_notification(
+            mcp_types.ClientNotification(
+                mcp_types.CancelledNotification(
+                    params=mcp_types.CancelledNotificationParams(requestId=1)
+                )
+            )
+        )
+        with pytest.raises(McpError, match="cancelled"):
+            await call
+        answered = len(sent)
+        await asyncio.sleep(0.2)
+        assert log == [], "the thread was still running all along"
+        assert len(sent) == answered
+        release.set()
+        assert (await client.list_tools()).tools
 
 
 async def test_a_debug_log_of_http_calls_holds_no_text_query_or_token(

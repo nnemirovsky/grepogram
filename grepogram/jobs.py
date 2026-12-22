@@ -19,7 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from types import FrameType
 from typing import Any
 
-NOTICE = "grepogram: finishing the current step before stopping, please wait"
+NOTICE = "grepogram: finishing the current step, please wait"
 
 _POOL = ThreadPoolExecutor(thread_name_prefix="grepogram")
 """A pool of its own, so a job that still waits for a thread can be cancelled (``asyncio`` hands
@@ -57,7 +57,7 @@ def _ended(future: "Future[Any]") -> None:
 
 
 def notice() -> None:
-    """Say on stderr, once while the jobs last, that a stop is waiting for them."""
+    """Say on stderr, once while the jobs last, that something is waiting for them to finish."""
     global _noticed
     with _guard:
         if _noticed:

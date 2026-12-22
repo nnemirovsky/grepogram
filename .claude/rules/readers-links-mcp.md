@@ -41,7 +41,7 @@ paths:
   `notifications/cancelled` cancels nothing (a disconnect or a shutdown does). Any new tool must
   work without them. The stdio server is built with none of these options. Progress notifications
   do work: they go out on the call's own stream (`mcp._reporting_progress`), which is what keeps
-  Claude Code from dropping a long call after five idle minutes, an SSE ping being no progress.
+  Claude Code from dropping a long call after five idle minutes, an SSE ping being no progress. They run in an anyio task group inside the request's cancel scope, so a cancel ends them while the tool still waits for its thread.
 - At `-v` the log still holds no argument or result over HTTP: `log.NOISY_LOGGERS` floors `mcp`
   and `sse_starlette` at INFO (the latter logs every chunk at DEBUG), and `log._WithoutArguments`
   cuts the SDK's root-logger validation warnings.
