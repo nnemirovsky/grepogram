@@ -43,7 +43,7 @@ Python 3.12 pinned, `uv` only (no pip, no global installs), developed on macOS.
 
 ## Releasing
 
-`.github/workflows/release.yml` runs on a `v*` tag. In order:
+`.github/workflows/release.yml` runs on a `v*` tag, or by hand for an existing one. In order:
 
 1. bump `__version__` in `grepogram/__init__.py` **and** `version` in
    `plugin/.claude-plugin/plugin.json` together, commit, and push to `main` (`release.yml` and a
@@ -51,13 +51,13 @@ Python 3.12 pinned, `uv` only (no pip, no global installs), developed on macOS.
 2. tag it `vX.Y.Z` and push the tag — the workflow refuses a tag whose name does not match
    `__version__`, so the two can never drift;
 3. it runs `uv build`, uploads `dist/` as an artifact (before the release step, so a failed
-   release still leaves the build to look at), and then publishes. **Either order of tag and
-   release works**: the step asks `gh release view` first, and creates the release
-   (`gh release create … --generate-notes --verify-tag`, so the tag must already be on the
-   remote) when there is none, or attaches the build to the release a workstation already
-   published (`gh release upload … --clobber`). `gh release create` has no update mode and
-   answers 422 `already_exists` for a tag that already has a release, so running both would
-   fail the job and, through `needs: release`, skip the PyPI upload entirely;
+   release still leaves the build to look at), and then publishes. The repository has **immutable
+   releases** on, so nothing can be attached to a published release: for notes of your own, create
+   the release as a draft before pushing the tag (`gh release create vX.Y.Z --draft --notes-file …`),
+   and the workflow attaches the build and publishes it. With no release it creates one with
+   generated notes. One published by hand stays without the build, and PyPI still gets it. A tag
+   whose run failed is finished with `gh workflow run release.yml -f tag=vX.Y.Z`, which runs the
+   workflow from `main` on the tag's code;
 4. the `pypi` job is gated on the repository variable `PYPI_PUBLISH == 'true'` and `needs:
    release`, downloads that artifact and uploads through trusted publishing (the `pypi`
    environment, `id-token: write`, no API token). Until the variable is set the job skips, so a
