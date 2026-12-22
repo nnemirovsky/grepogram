@@ -3,6 +3,16 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # finishes a release whose tag is already out, e.g. after a failed run: a rerun would use the
+  # workflow file the tag carries, bug included
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: an existing tag to publish, e.g. v0.4.0
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -14,6 +24,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: refs/tags/${{ env.TAG }}
 
       - uses: astral-sh/setup-uv@v10.3.3
         with:
@@ -23,10 +34,10 @@ jobs:
       # version the package would install as or with the plugin manifest's version
       - name: check the tag, package and plugin versions agree
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${TAG#v}"
           version="$(grep -oE '__version__ = "[^"]+"' grepogram/__init__.py | cut -d'"' -f2)"
           if [ "$tag" != "$version" ]; then
-            echo "tag $GITHUB_REF_NAME does not match grepogram/__init__.py version $version" >&2
+            echo "tag $TAG does not match grepogram/__init__.py version $version" >&2
             exit 1
           fi
           plugin_version="$(jq -r .version plugin/.claude-plugin/plugin.json)"
@@ -49,21 +60,25 @@ jobs:
           if-no-files-found: error
 
       # gh ships on the runner, so the release needs no third-party action.
-      # Both ways of cutting a release reach here, so this handles both: a tag
-      # pushed on its own (the release does not exist yet, `create` makes it),
-      # and a release published from a workstation first (`create` would fail
-      # 422 already_exists, so the build is attached to what is already there).
-      # `gh release create` has no update mode — attaching is `gh release
-      # upload` — and the two must never both run, or the assets double up.
+      # The repository has immutable releases on: once one is published nothing
+      # can be attached to it. So `create` uploads before it publishes, a draft
+      # made on a workstation gets the build and is then published, and a
+      # release already published without the build is left as it is (its
+      # distributions are on PyPI) instead of failing the job and, through
+      # `needs: release`, skipping PyPI.
       - name: publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "release $GITHUB_REF_NAME already exists; attaching the build to it"
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          if ! draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
+            gh release create "$TAG" dist/* --generate-notes --verify-tag
+          elif [ "$draft" = true ]; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false --verify-tag
+          elif [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .immutable)" = true ]; then
+            echo "::warning::release $TAG is immutable, so the build is not attached to it"
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+            gh release upload "$TAG" dist/* --clobber
           fi
 
   pypi:
