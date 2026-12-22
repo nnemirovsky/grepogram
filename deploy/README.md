@@ -58,7 +58,7 @@ Sign in on the server, in a real terminal. Do not copy session files from anothe
 ```bash
 docker compose run --rm sync grepogram auth
 # a second account: docker compose run --rm sync grepogram auth --account work
-docker compose run --rm sync grepogram dialogs
+docker compose run --rm sync grepogram dialogs -- "part of a chat name"
 docker compose run --rm sync grepogram sources add -- @some_chat
 ```
 
@@ -138,7 +138,7 @@ claude mcp add-json --scope user grepogram-remote \
 
 ### Cancelling
 
-Cancelling a call does not necessarily stop it over HTTP: an MCP cancel notification reaches a server instance that knows nothing of the call, and only a closed connection or a stopped server cancels it. To stop a research run from joining more chats, `research_stop` voids the approvals it has not used yet, or restart the server with `docker compose restart mcp` (it waits for a write in progress).
+Cancelling a call does not necessarily stop it over HTTP: an MCP cancel notification reaches a server instance that knows nothing of the call, and only a closed connection or a stopped server cancels it. To stop a research run from joining more chats, `research_stop` voids the approvals it has not used yet, or restart the server with `docker compose restart mcp` (it waits for a write in progress, up to the 90 s stop grace period, and the next run repairs a write that was cut off).
 
 ### Permissions
 

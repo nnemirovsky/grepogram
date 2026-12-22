@@ -164,7 +164,13 @@ paths:
   sits at every place such a teardown reaches (`jobs.drain`): `db.Connection.close`, for the index
   and `research.db` alike, `joined_to_thread` itself (an abandoned coroutine being closed blocks
   there) and `SyncLock.__exit__` on a `KeyboardInterrupt` or `GeneratorExit`. A new connection
-  class or lock that guards a job's writes goes through it too. A job still waiting for a thread of the helper's own pool is cancelled instead of
+  class or lock that guards a job's writes goes through it too. A job may never end, so the third
+  signal of one wait calls `os._exit(130)` (`jobs.press`): nothing is closed or unlocked, and the
+  writer dies with the process. The count lives in `jobs` and starts over once no job is left.
+  `jobs.watching` (inside `joined_to_thread`) counts the SIGINTs an event loop takes before
+  `drain` does. A handler that calls `press` itself is marked `@jobs.counting`, as the HTTP
+  server's `_Server.handle_exit` is, and is left installed. That server installs it around the
+  whole run and keeps uvicorn from installing or re-raising anything (`capture_signals`). A job still waiting for a thread of the helper's own pool is cancelled instead of
   run, except with `always=True` (`index_pending`, the step that follows a cancelled fetch). The
   lanes of a sync run in a task of their own (`sync._run_lanes`), or an `anyio` scope would spin
   re-cancelling the caller while a lane joins its thread. A cancelled caller awaits the job inside a shielded

@@ -106,7 +106,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
 from telethon import errors as tg_errors
 
-from grepogram import config, consent, db, embed, filters, research, research_db, tg
+from grepogram import config, consent, db, embed, filters, jobs, research, research_db, tg
 from grepogram import rerank as reranking
 from grepogram import search as retrieval
 from grepogram import sources as sourcing
@@ -1754,17 +1754,32 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def _exit_on_signal(signum: int, frame: FrameType | None) -> None:
-    raise SystemExit(0)
+class _Server(uvicorn.Server):
+    """uvicorn with signal handling that a repeated signal gets out of.
+
+    uvicorn's own handler only sets flags, and the shutdown then waits for a call's worker job
+    however long it takes. Its handlers also go before the run is torn down, and re-raise what
+    they caught. Here :func:`_serve_http` installs :meth:`handle_exit` around the whole run.
+    """
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        yield
+
+    @jobs.counting
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        jobs.press()
+        super().handle_exit(sig, frame)
 
 
 def _serve_http(app: ASGIApp, host: str, port: int) -> None:
-    """Run ``app`` under uvicorn until SIGINT or SIGTERM.
+    """Run ``app`` under uvicorn until SIGINT or SIGTERM. The first one shuts down gracefully,
+    waiting for a job that writes; the third ends the process (:func:`grepogram.jobs.press`).
 
     ``log_config=None`` leaves uvicorn's loggers to the handlers :func:`setup_logging` installed
     (its own configuration writes the access log to stdout), and the access log is off.
     """
-    server = uvicorn.Server(
+    server = _Server(
         uvicorn.Config(
             app,
             host=host,
@@ -1778,14 +1793,13 @@ def _serve_http(app: ASGIApp, host: str, port: int) -> None:
             timeout_graceful_shutdown=SHUTDOWN_GRACE_S,
         )
     )
-    # uvicorn shuts down gracefully, then raises the signal again for whoever handled it before;
-    # the default SIGTERM action would kill the process ahead of the cleanup in `main`.
-    previous = signal.signal(signal.SIGTERM, _exit_on_signal)
+    handled = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.signal(sig, server.handle_exit) for sig in handled}
     try:
-        with contextlib.suppress(KeyboardInterrupt):
-            server.run()
+        server.run()
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

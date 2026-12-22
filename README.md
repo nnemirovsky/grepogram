@@ -1530,7 +1530,13 @@ another tool call is already syncing waits for it — for at most `auto_sync_bud
 and then searches the fresh index; a sync still running after that is reported as a warning and
 the search runs on the index as it is. `sources_remove` calls queue behind each other, a sync or a
 stale `search` waits for a removal in progress (a `search` within the same budget), and a removal
-asked for during a `research_run` is refused. A sync resolves its sources from the config as it is once
+asked for during a `research_run` is refused.
+
+A stopped command or server first finishes the step that is writing. For a step that takes too
+long or never ends, the third Ctrl-C ends the process at once with exit code 130, closing and
+releasing nothing, and the next run repairs what it left as it does after any killed process.
+`grepogram-mcp --http` counts SIGINT and SIGTERM together, so one `docker stop` still shuts down
+cleanly. Over stdio it counts Ctrl-C, and a SIGTERM ends it at once. A sync resolves its sources from the config as it is once
 it holds the lock, so a source removed while the sync was still loading its model or connecting
 is not fetched again. Chats
 Telegram refuses (left, kicked, private) are marked `unavailable`, retried on every sync, and

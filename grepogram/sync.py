@@ -1664,31 +1664,33 @@ async def joined_to_thread[T](
 
     Ctrl-C pressed again tears the event loop down around the shield. The coroutine then cannot
     unwind past the job: it waits for it where it is (:func:`grepogram.jobs.drain`), as every
-    connection's ``close`` and a :class:`SyncLock` left by such a teardown do.
+    connection's ``close`` and a :class:`SyncLock` left by such a teardown do. The third Ctrl-C of
+    one wait ends the process (:func:`grepogram.jobs.press`), for a step that never ends.
 
     ``abort`` is for a cancellation and nothing else: a job that *raised* has already stopped,
     and the budget ``abort`` expires is the whole run's, shared by every account's queue — one
     chat's failed re-cut would otherwise end every other account's fetch at its next batch.
     """
-    submitted = jobs.submit(job)
-    future = asyncio.wrap_future(submitted)
-    try:
-        return await asyncio.shield(future)
-    except GeneratorExit:  # an abandoned coroutine being closed: nothing can be awaited here
-        if abort is not None:
-            abort()
-        raise
-    except BaseException:
-        if future.done():
+    with jobs.watching():
+        submitted = jobs.submit(job)
+        future = asyncio.wrap_future(submitted)
+        try:
+            return await asyncio.shield(future)
+        except GeneratorExit:  # an abandoned coroutine being closed: nothing can be awaited here
+            if abort is not None:
+                abort()
             raise
-        if abort is not None:
-            abort()
-        if always or not submitted.cancel():
-            await _join(future)
-        raise
-    finally:
-        # nothing unwinds past a running job, or the locks above would be given up under it
-        jobs.drain(submitted)
+        except BaseException:
+            if future.done():
+                raise
+            if abort is not None:
+                abort()
+            if always or not submitted.cancel():
+                await _join(future)
+            raise
+        finally:
+            # nothing unwinds past a running job, or the locks above would be given up under it
+            jobs.drain(submitted)
 
 
 async def _join(future: "asyncio.Future[Any]") -> None:
