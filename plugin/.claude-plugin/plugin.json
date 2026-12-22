@@ -2,7 +2,7 @@
   "name": "grepogram",
   "displayName": "grepogram",
   "version": "0.3.0",
-  "description": "Search your opt-in Telegram chats locally with hybrid BM25 + embedding retrieval, from Claude Code through the grepogram CLI",
+  "description": "Search a local index of your opt-in Telegram chats with hybrid BM25 + embedding retrieval, from Claude Code through the grepogram CLI",
   "author": {"name": "Nikita Nemirovsky", "url": "https://github.com/nnemirovsky"},
   "homepage": "https://github.com/nnemirovsky/grepogram",
   "repository": "https://github.com/nnemirovsky/grepogram",

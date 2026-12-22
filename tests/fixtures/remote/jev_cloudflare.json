@@ -1,0 +1,44 @@
+{
+  "source": "https://developers.cloudflare.com/ai/models/typesafe/jev/ with its schema-input.json and schema-output.json, read 2026-12-22; written from the documented shape, never called. The page does not say whether /ai/run wraps the answer in the usual result/success envelope, so both are accepted",
+  "endpoint": "https://api.cloudflare.com/client/v4/accounts/0123abcd/ai/run",
+  "model": "typesafe/jev",
+  "request": {
+    "model": "typesafe/jev",
+    "input": {
+      "state": {
+        "query": "как получить ВНЖ",
+        "passages": {
+          "p0": "подал на ВНЖ через банк",
+          "p1": "продам велосипед"
+        }
+      },
+      "questions": {
+        "p0": {
+          "type": "noul",
+          "instructions": "Is the passage at `passages.p0` relevant to `query`, meaning it contains information that answers, supports or contradicts it?"
+        },
+        "p1": {
+          "type": "noul",
+          "instructions": "Is the passage at `passages.p1` relevant to `query`, meaning it contains information that answers, supports or contradicts it?"
+        }
+      }
+    }
+  },
+  "response": {
+    "model": "jev-1.13.0",
+    "answers": {
+      "p0": {
+        "type": "noul",
+        "noul": 0.97
+      },
+      "p1": {
+        "type": "noul",
+        "noul": 0.02
+      }
+    },
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 12
+    }
+  }
+}

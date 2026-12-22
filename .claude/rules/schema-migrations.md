@@ -46,7 +46,8 @@ paths:
   `units.reactions`, the `messages_media_pending` partial index) is the model, and steps `7`
   (accounts: `accounts`, `chats.peer_id` / `scope` unique together, `chat_access`,
   `chat_sources`), `8` (`messages.fwd_peer_id` / `fwd_msg_id` / `fwd_date`, `message_links`)
-  and `9` (`messages.links_read` / `lead_seq`, `peer_cache`) followed it; `RECIPE_VERSION` did
+  `9` (`messages.links_read` / `lead_seq`, `peer_cache`) and `10` (`units.embed_failed` /
+  `embed_slow`) followed it; `RECIPE_VERSION` did
   not move for any of them, unit text being unchanged. The media
   index's predicate carries `media_kind IS NOT NULL` as well as `media_state = 0`, or it would
   cover every row in the table forever and the pending query would stay a scan.

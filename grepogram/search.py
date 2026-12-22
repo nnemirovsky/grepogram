@@ -53,7 +53,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import get_args
 
-from grepogram import db, embed, index, links, units
+from grepogram import db, embed, index, links, remote, units
 from grepogram import rerank as reranking
 from grepogram.embed import Embedder, ModelUnavailable
 from grepogram.filters import account_chats
@@ -69,6 +69,7 @@ from grepogram.models import (
     SearchResult,
     UnitRow,
 )
+from grepogram.remote import RemoteError
 from grepogram.rerank import Reranker
 from grepogram.stem import FtsOp, fts_query, stem_token, tokenize
 from grepogram.units import chronological, message_body, render_line, window_topic
@@ -99,11 +100,14 @@ SCORE_SPAN_EPSILON = 1e-6
 
 Below it the candidates are all but tied and the division would turn rounding noise into a full
 ordering; an exact ``hi == lo`` test would let a ``1e-9`` spread do exactly that."""
+DENSE_WARNING = "dense search unavailable: "
+RERANK_WARNING = "reranking unavailable: "
+"""How the warnings of a degraded search start, each followed by the reason."""
 _OPS: tuple[FtsOp, ...] = ("AND", "OR")
 
 EmbedderLoader = Callable[[Config], Embedder]
 RerankerLoader = Callable[[Config], Reranker]
-"""How :func:`search` obtains a model it was not handed: :func:`grepogram.embed.load_embedder`
+"""How :func:`search` obtains a model it was not handed: :func:`grepogram.embed.load_query_embedder`
 and :func:`grepogram.rerank.load_reranker` by default; the MCP server passes loaders that keep
 the loaded model and remember a failure, so a model that cannot load is tried once."""
 
@@ -243,10 +247,11 @@ def dense_units(
     cosine similarity; a unit with no similarity at all (cosine ≤ 0) is not a match.
 
     Without an ``embedder`` one is loaded through ``load_embedder`` (default
-    :func:`grepogram.embed.load_embedder`), which is not called while ``unit_vec`` is missing or
-    empty — nothing to search, no point loading a model. Raises :class:`DenseUnavailable` in
-    that case, when the model cannot load, and when the stored vectors come from another model
-    or width than the embedder.
+    :func:`grepogram.embed.load_query_embedder`), which is not called while ``unit_vec`` is
+    missing or empty — nothing to search, no point loading a model. Raises
+    :class:`DenseUnavailable` in that case, when the model cannot load or its endpoint fails,
+    and when the stored vectors come from another model or width than the embedder, or a local
+    query embedder fails the parity check.
     """
     if not db.has_vectors(conn):
         raise DenseUnavailable(NO_VECTORS)
@@ -254,16 +259,19 @@ def dense_units(
         return []
     if embedder is None:
         try:
-            embedder = (embed.load_embedder if load_embedder is None else load_embedder)(cfg)
+            embedder = (embed.load_query_embedder if load_embedder is None else load_embedder)(cfg)
         except ModelUnavailable as exc:
             raise DenseUnavailable(str(exc)) from exc
     try:
         index.check_embedding_space(conn, embedder)
+        index.check_query_parity(conn, embedder, remote.QUERY_BUDGET)
         found = index.knn(
             conn, embedder.embed_query(query), filters, limit, cfg.search.vec_fanout_max
         )
     except EmbeddingSpaceMismatch as exc:
         raise DenseUnavailable(str(exc)) from exc
+    except RemoteError as exc:
+        raise DenseUnavailable(remote.explain(exc)) from exc
     return [Match(unit_id, 1.0 - distance) for unit_id, distance in found if distance < 1.0]
 
 
@@ -601,7 +609,7 @@ def _retrieve(
                 conn, cfg, query, filters, limit, embedder, load_embedder=load_embedder
             )
         except DenseUnavailable as exc:
-            warnings.append(f"dense search unavailable: {exc}")
+            warnings.append(f"{DENSE_WARNING}{exc}")
             effective = "lexical"
     if effective != "dense" and fts_query(query) is None:
         note = f"query {query!r} has no searchable words (letters or digits)"
@@ -690,7 +698,10 @@ def _rerank(
             reranker = (reranking.load_reranker if load_reranker is None else load_reranker)(cfg)
         scores = reranker.score(query, [candidate.unit.text for candidate in candidates])
     except ModelUnavailable as exc:
-        warnings.append(f"reranking unavailable: {exc}")
+        warnings.append(f"{RERANK_WARNING}{exc}")
+        return candidates, False
+    except RemoteError as exc:
+        warnings.append(f"{RERANK_WARNING}{remote.explain(exc)}")
         return candidates, False
     if len(scores) != len(candidates):
         # not redundant with the model's own check: any Reranker may answer the wrong number of
@@ -710,8 +721,8 @@ def _rerank(
 def _with_reaction_bonus(cfg: Config, candidates: list[_Candidate]) -> list[_Candidate]:
     """The reranked candidates on a normalised scale, each raised by what its unit was reacted to.
 
-    The cross-encoder's own scores are raw logits spanning several units
-    (:func:`grepogram.rerank.as_scores` passes ``predict`` through unchanged), so no fixed
+    A reranker's scores come on its own scale (:func:`grepogram.rerank.as_scores` passes
+    ``predict`` through unchanged, a remote one answers what its endpoint does), so no fixed
     weight means the same thing twice. They are therefore min-max normalised across this
     candidate set to ``[0, 1]`` first, and the bonus — ``reaction_weight`` times
     :func:`_reaction_share` — is added on that scale, where ``reaction_weight = 0.05`` buys at

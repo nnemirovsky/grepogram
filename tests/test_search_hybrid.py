@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, NoReturn
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
@@ -17,13 +18,16 @@ from grepogram.models import (
     Filters,
     Hit,
     MessageRow,
+    ModelsCfg,
     SearchCfg,
     SearchResult,
     UnitRow,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteAuthError, RemoteError, RemoteQuotaError
 from grepogram.rerank import FakeReranker
 from grepogram.search import DenseUnavailable, Match
+from tests.fakes import FailingEmbedder, RefusingReranker, with_consent
 from tests.fixtures import chat_ru
 
 ARG = chat_ru.ARG_ID
@@ -758,7 +762,7 @@ def _markers(hits: list[Hit]) -> list[str]:
 
 
 def _bonus_search(
-    conn: sqlite3.Connection, cfg: Config, reranker: MarkerReranker, k: int = 40
+    conn: sqlite3.Connection, cfg: Config, reranker: reranking.Reranker, k: int = 40
 ) -> SearchResult:
     return search.search(conn, cfg, "DNI turno", ONLY_BONUS, k, mode="lexical", reranker=reranker)
 
@@ -869,3 +873,142 @@ def test_a_degenerate_spread_does_not_reorder_by_reactions_alone(
         _bonus_search(conn, _weighted(0.0), MarkerReranker(FLAT)).hits
     )
     assert _markers(_bonus_search(conn, _weighted(0.05), MarkerReranker(hairline)).hits) == order
+
+
+# --- a local query embedder -------------------------------------------------------------------
+
+
+def test_a_query_embedder_that_fails_parity_leaves_lexical_hits_and_a_warning(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
+) -> None:
+    class Shifted(FakeEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [row[1:] + row[:1] for row in super().embed(texts)]
+
+    other = Shifted()
+    query = embed.QueryEmbedder(other, ("x",), 512)
+
+    result = search.search(conn, CFG, "Recoleta", ALL, embedder=query, rerank=False)
+
+    assert result.hits
+    assert any("mean cosine" in warning for warning in result.warnings)
+
+
+def test_a_query_embedder_that_passes_parity_answers_dense_search(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
+) -> None:
+    query = embed.QueryEmbedder(FakeEmbedder(), ("x",), 512)
+    assert search.dense_units(conn, CFG, "Recoleta", ALL, 5, query)
+
+
+# --- remote failures --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RemoteError("api.example.com", 503),
+        RemoteError("api.example.com", reason="ReadTimeout"),
+        RemoteAuthError("api.example.com", 401, "the key was refused"),
+        RemoteQuotaError("api.example.com", 429, "rate or quota limit"),
+    ],
+)
+def test_a_failing_query_embedding_leaves_lexical_hits_and_a_warning(
+    conn: sqlite3.Connection,
+    loaded: chat_ru.Loaded,
+    embedded: CountingEmbedder,
+    error: RemoteError,
+) -> None:
+    result = search.search(
+        conn, CFG, "Recoleta", ALL, embedder=FailingEmbedder(error=error), rerank=False
+    )
+
+    assert result.hits
+    assert result.warnings == [f"dense search unavailable: {error}; {error.hint}"]
+
+
+def test_a_failing_reranker_keeps_the_fused_order_and_warns(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
+) -> None:
+    plain = search.search(conn, CFG, "Recoleta", ALL, embedder=embedded, rerank=False)
+    result = search.search(
+        conn, CFG, "Recoleta", ALL, embedder=embedded, reranker=RefusingReranker()
+    )
+
+    assert _keys(result.hits) == _keys(plain.hits)
+    assert [hit.score for hit in result.hits] == [hit.score for hit in plain.hits]
+    assert result.warnings == [
+        "reranking unavailable: rerank.example.com: HTTP 500; "
+        "check the endpoint (`grepogram models status`) and try again"
+    ]
+
+
+def test_the_cli_search_answers_over_a_failing_endpoint(
+    embedded_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+    monkeypatch.setattr(reranking, "load_reranker", lambda cfg: RefusingReranker())
+
+    result = CliRunner().invoke(cli.app, ["search", "--json", "--", "Recoleta"])
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert document["hits"]
+    assert [warning.split(":")[0] for warning in document["warnings"]] == [
+        "dense search unavailable",
+        "reranking unavailable",
+    ]
+
+
+def _remote_marker(
+    monkeypatch: pytest.MonkeyPatch, flavor: reranking.HttpFlavor, scores: dict[str, float]
+) -> reranking.HttpReranker:
+    """A remote reranker whose endpoint scores a text by the marker word it carries."""
+    cohere = flavor == "cohere"
+    field = "relevance_score" if cohere else "score"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        texts = payload["documents" if cohere else "texts"]
+        rows = [
+            {"index": i, field: next(v for word, v in scores.items() if word in text)}
+            for i, text in enumerate(texts)
+        ]
+        rows.reverse()
+        return httpx.Response(200, json={"results": rows} if cohere else rows)
+
+    models = ModelsCfg(rerank_provider=flavor, rerank_endpoint="http://rerank:8080")
+    cfg = with_consent(Config(models=models), "rerank")
+    return reranking.HttpReranker(cfg, flavor, transport=httpx.MockTransport(answer))
+
+
+@pytest.mark.parametrize("flavor", ["cohere", "tei"])
+def test_remote_scores_feed_the_reaction_bonus_like_local_ones(
+    conn: sqlite3.Connection,
+    bonus_chat: ChatRow,
+    monkeypatch: pytest.MonkeyPatch,
+    flavor: reranking.HttpFlavor,
+) -> None:
+    scores = NEAR_TIED["fraction"]
+    _react(conn, bravo=20)
+    local = _bonus_search(conn, _weighted(0.05), MarkerReranker(scores))
+    far = _bonus_search(conn, _weighted(0.05), _remote_marker(monkeypatch, flavor, scores))
+    assert far.warnings == []
+    assert _markers(far.hits) == _markers(local.hits) == ["bravo", "alfa", "charlie", "delta"]
+    assert [h.score for h in far.hits] == [h.score for h in local.hits]
+
+
+def test_remote_probabilities_closer_than_the_spread_guard_are_left_alone(
+    conn: sqlite3.Connection, bonus_chat: ChatRow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sigmoid scores irrelevant texts in a band near zero: below the guard reactions must
+    not re-order it, above it the band is normalised like any other."""
+    _react(conn, delta=50)
+    tied = {"alfa": 4e-7, "bravo": 3e-7, "charlie": 2e-7, "delta": 1e-7}
+    result = _bonus_search(conn, _weighted(0.05), _remote_marker(monkeypatch, "tei", tied))
+    assert _markers(result.hits) == ["alfa", "bravo", "charlie", "delta"]
+    assert [h.score for h in result.hits] == [4e-7, 3e-7, 2e-7, 1e-7]
+    apart = {word: score * 100 for word, score in tied.items()}
+    spread = _bonus_search(conn, _weighted(0.05), _remote_marker(monkeypatch, "tei", apart))
+    assert spread.hits[0].score == pytest.approx(1.0, abs=0.05)
+    assert _markers(spread.hits) == ["alfa", "bravo", "charlie", "delta"]

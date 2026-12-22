@@ -1,0 +1,12 @@
+{
+  "status": "succeeded",
+  "createdDateTime": "2026-12-22T06:00:00Z",
+  "lastUpdatedDateTime": "2026-12-22T06:00:02Z",
+  "analyzeResult": {
+    "apiVersion": "2024-11-30",
+    "modelId": "prebuilt-read",
+    "stringIndexType": "textElements",
+    "content": "КОНСУЛЬСТВО\nОТКРЫТО с 9:00",
+    "pages": [{"pageNumber": 1}]
+  }
+}

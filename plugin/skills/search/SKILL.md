@@ -6,7 +6,7 @@ allowed-tools: Bash(grepogram --version:*), Bash(grepogram search:*), Bash(grepo
 
 # Searching the user's Telegram chats with grepogram
 
-Search runs offline over the chats the user opted in to. Drive it through the `grepogram` CLI with Bash and read the `--json` output.
+Search reads a local index of the chats the user opted in to. If the user confirmed a remote model, the query or message text may go to that endpoint (a remote reranker gets both). Drive it through the `grepogram` CLI with Bash and read the `--json` output.
 
 ## Preflight
 

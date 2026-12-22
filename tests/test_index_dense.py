@@ -1,4 +1,5 @@
 import asyncio
+import math
 import sqlite3
 import threading
 import time
@@ -25,7 +26,14 @@ from grepogram.models import (
 )
 from grepogram.paths import Paths
 from grepogram.sync import SyncBudget, SyncLock
-from tests.fakes import FakeClient, make_channel, make_dialog, make_folder, make_user
+from tests.fakes import (
+    FakeClient,
+    make_channel,
+    make_dialog,
+    make_folder,
+    make_user,
+    vec_rowids,
+)
 from tests.fixtures import chat_ru, tl
 
 ARG = chat_ru.ARG_ID
@@ -148,12 +156,6 @@ def _sync(conn: sqlite3.Connection, chat: ChatRow, rows: Iterable[MessageRow]) -
     return ids
 
 
-def _vec_rowids(conn: sqlite3.Connection) -> list[int]:
-    if not db.has_vec_table(conn):
-        return []
-    return sorted(int(row[0]) for row in conn.execute("SELECT rowid FROM unit_vec"))
-
-
 def _unit_ids(conn: sqlite3.Connection) -> set[int]:
     return {int(row[0]) for row in conn.execute("SELECT id FROM units")}
 
@@ -198,23 +200,23 @@ def test_ensure_embedding_space_creates_the_table_and_records_the_space(
 def test_ensure_embedding_space_keeps_a_matching_space(
     conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
 ) -> None:
-    before = _vec_rowids(conn)
+    before = vec_rowids(conn)
     index.ensure_embedding_space(conn, FakeEmbedder())
-    assert _vec_rowids(conn) == before
+    assert vec_rowids(conn) == before
     assert db.count_dirty_units(conn) == 0
 
 
 def test_ensure_embedding_space_rejects_another_model_or_width(
     conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
 ) -> None:
-    before = _vec_rowids(conn)
+    before = vec_rowids(conn)
     with pytest.raises(EmbeddingSpaceMismatch, match=r"fake \(256-d\).*fake \(8-d\).*--reembed"):
         index.ensure_embedding_space(conn, FakeEmbedder(dim=8))
     with pytest.raises(EmbeddingSpaceMismatch, match="other-model"):
         index.ensure_embedding_space(conn, OtherModel())
     with pytest.raises(EmbeddingSpaceMismatch):
         index.embed_dirty_units(conn, OtherModel())
-    assert _vec_rowids(conn) == before
+    assert vec_rowids(conn) == before
     assert db.vec_dim(conn) == FAKE_DIM
     assert db.get_meta(conn, db.META_EMBED_MODEL) == "fake"
     assert db.count_dirty_units(conn) == 0
@@ -233,13 +235,13 @@ def test_check_embedding_space_is_read_only(
     index.check_embedding_space(conn, embedder)
     assert not db.has_vec_table(conn) and db.get_meta(conn, db.META_EMBED_MODEL) is None
     index.embed_dirty_units(conn, embedder)
-    before = _vec_rowids(conn)
+    before = vec_rowids(conn)
     index.check_embedding_space(conn, FakeEmbedder())
     with pytest.raises(EmbeddingSpaceMismatch, match=r"fake \(256-d\).*fake \(8-d\).*--reembed"):
         index.check_embedding_space(conn, FakeEmbedder(dim=8))
     with pytest.raises(EmbeddingSpaceMismatch, match="fake.*other-model"):
         index.check_embedding_space(conn, OtherModel())
-    assert _vec_rowids(conn) == before
+    assert vec_rowids(conn) == before
     assert db.get_meta(conn, db.META_EMBED_MODEL) == "fake"
     assert db.count_dirty_units(conn) == 0
     assert not conn.in_transaction
@@ -252,11 +254,11 @@ def test_ensure_embedding_space_reembed_rebuilds_for_a_new_width(
     small = FakeEmbedder(dim=8)
     index.ensure_embedding_space(conn, small, reembed=True)
     assert db.vec_dim(conn) == 8
-    assert _vec_rowids(conn) == []
+    assert vec_rowids(conn) == []
     assert db.count_dirty_units(conn) == len(all_ids)
     assert all(u.embedded_model is None for u in _units(conn).values())
     assert index.embed_dirty_units(conn, small) == len(all_ids)
-    assert _vec_rowids(conn) == sorted(all_ids)
+    assert vec_rowids(conn) == sorted(all_ids)
     assert index.knn(conn, small.embed_query("ВНЖ"), ALL, 3, FANOUT) != []
 
 
@@ -266,10 +268,10 @@ def test_ensure_embedding_space_reembed_clears_a_matching_space_too(
     all_ids = _unit_ids(conn)
     index.ensure_embedding_space(conn, embedded, reembed=True)
     assert db.vec_dim(conn) == FAKE_DIM
-    assert _vec_rowids(conn) == []
+    assert vec_rowids(conn) == []
     assert db.count_dirty_units(conn) == len(all_ids)
     assert index.embed_dirty_units(conn, embedded) == len(all_ids)
-    assert _vec_rowids(conn) == sorted(all_ids)
+    assert vec_rowids(conn) == sorted(all_ids)
 
 
 # --- embed_dirty_units -----------------------------------------------------------------------
@@ -281,7 +283,7 @@ def test_embed_dirty_units_embeds_every_unit_once(
     all_units = _units(conn)
     assert all(u.dirty and u.embedded_model is None for u in all_units.values())
     assert index.embed_dirty_units(conn, embedder) == len(all_units)
-    assert _vec_rowids(conn) == sorted(all_units)
+    assert vec_rowids(conn) == sorted(all_units)
     assert embedder.embedded == [all_units[unit_id].text for unit_id in sorted(all_units)]
     after = _units(conn)
     assert all(not u.dirty and u.embedded_model == "fake" for u in after.values())
@@ -289,7 +291,7 @@ def test_embed_dirty_units_embeds_every_unit_once(
     embedder.batches.clear()
     assert index.embed_dirty_units(conn, embedder) == 0
     assert embedder.batches == []
-    assert _vec_rowids(conn) == sorted(all_units)
+    assert vec_rowids(conn) == sorted(all_units)
     assert not conn.in_transaction
 
 
@@ -299,7 +301,7 @@ def test_embed_dirty_units_walks_the_units_in_slices(
     total = len(_unit_ids(conn))
     assert index.embed_dirty_units(conn, embedder, batch=10) == total
     assert [len(batch) for batch in embedder.batches] == [10, 10, total - 20]
-    assert _vec_rowids(conn) == sorted(_unit_ids(conn))
+    assert vec_rowids(conn) == sorted(_unit_ids(conn))
     with pytest.raises(ValueError, match="batch"):
         index.embed_dirty_units(conn, embedder, batch=0)
 
@@ -319,14 +321,14 @@ def test_embed_dirty_units_stops_between_slices_when_the_budget_expires(
     monkeypatch.setattr(embedder, "embed", slow_embed)
     budget = SyncBudget(10, clock=clock)
     assert index.embed_dirty_units(conn, embedder, batch=10, budget=budget) == 10
-    assert len(_vec_rowids(conn)) == 10
+    assert len(vec_rowids(conn)) == 10
     assert db.count_dirty_units(conn) == total - 10
     assert index.embed_dirty_units(conn, embedder, batch=10, budget=SyncBudget(0)) == 0
     embedder.batches.clear()
     assert index.embed_dirty_units(conn, embedder) == total - 10
     assert len(embedder.embedded) == total - 10
     assert db.count_dirty_units(conn) == 0
-    assert _vec_rowids(conn) == sorted(_unit_ids(conn))
+    assert vec_rowids(conn) == sorted(_unit_ids(conn))
 
 
 def test_embed_dirty_units_re_embeds_only_units_marked_dirty_again(
@@ -337,7 +339,7 @@ def test_embed_dirty_units_re_embeds_only_units_marked_dirty_again(
     conn.execute("UPDATE units SET dirty = 1 WHERE id = ?", (target,))
     assert index.embed_dirty_units(conn, embedded) == 1
     assert embedded.batches == [[all_units[target].text]]
-    assert _vec_rowids(conn) == sorted(all_units)
+    assert vec_rowids(conn) == sorted(all_units)
     assert db.count_dirty_units(conn) == 0
 
 
@@ -349,13 +351,13 @@ def test_embed_dirty_units_does_not_store_zero_vectors(
     assert embedder.embed_query(stamps) == [0.0] * FAKE_DIM
     ids = db.insert_units(conn, [_unit([1], stamps), _unit([2], "hello world")])
     assert index.embed_dirty_units(conn, embedder) == 2
-    assert _vec_rowids(conn) == [ids[1]]
+    assert vec_rowids(conn) == [ids[1]]
     assert db.count_dirty_units(conn) == 0
     with db.transaction(conn):
         conn.execute("UPDATE units SET text = ? WHERE id = ?", (stamps, ids[1]))
     conn.execute("UPDATE units SET dirty = 1 WHERE id = ?", (ids[1],))
     assert index.embed_dirty_units(conn, embedder) == 1
-    assert _vec_rowids(conn) == []
+    assert vec_rowids(conn) == []
     assert index.knn(conn, embedder.embed_query("hello world"), ALL, 5, FANOUT) == []
 
 
@@ -364,7 +366,7 @@ def test_embed_dirty_units_rejects_a_short_answer(
 ) -> None:
     with pytest.raises(RuntimeError, match="vectors for"):
         index.embed_dirty_units(conn, ShortEmbedder())
-    assert _vec_rowids(conn) == []
+    assert vec_rowids(conn) == []
     assert db.count_dirty_units(conn) == len(_unit_ids(conn))
     assert not conn.in_transaction
 
@@ -378,7 +380,7 @@ def test_recut_window_drops_the_old_vector_and_knn_stays_within_units(
     _sync(conn, chat, [_msg(1, 0, "где открыть счёт?"), _msg(2, 1, "в Galicia", reply_to=1)])
     assert index.embed_dirty_units(conn, embedder) == 2
     old_ids = _unit_ids(conn)
-    assert _vec_rowids(conn) == sorted(old_ids)
+    assert vec_rowids(conn) == sorted(old_ids)
     query = embedder.embed_query("счёт в Galicia")
     assert set(_ids(index.knn(conn, query, ALL, 10, FANOUT))) == old_ids
 
@@ -387,11 +389,11 @@ def test_recut_window_drops_the_old_vector_and_knn_stays_within_units(
     recut = old_ids - new_ids
     assert len(recut) == 1
     assert {_units(conn)[unit_id].kind for unit_id in old_ids & new_ids} == {"thread"}
-    assert set(_vec_rowids(conn)) == old_ids & new_ids
+    assert set(vec_rowids(conn)) == old_ids & new_ids
     assert set(_ids(index.knn(conn, query, ALL, 10, FANOUT))) == old_ids & new_ids
 
     assert index.embed_dirty_units(conn, embedder) == 1
-    assert _vec_rowids(conn) == sorted(new_ids)
+    assert vec_rowids(conn) == sorted(new_ids)
     hits = set(_ids(index.knn(conn, query, ALL, 10, FANOUT)))
     assert hits == new_ids
     assert hits & _units_with(conn, CHAT, 3)
@@ -404,7 +406,7 @@ def test_delete_chat_removes_the_chats_vectors(
     query = embedded.embed_query("TBC Magti Tbilisi")
     assert {_units(conn)[r].chat_id for r in _ids(index.knn(conn, query, ALL, 3, FANOUT))} == {GEO}
     db.delete_chat(conn, GEO)
-    assert set(_vec_rowids(conn)) == arg_ids
+    assert set(vec_rowids(conn)) == arg_ids
     hits = index.knn(conn, query, ALL, 10, FANOUT)
     assert hits and set(_ids(hits)) <= arg_ids
 
@@ -416,7 +418,7 @@ def test_delete_unit_vectors_with_vectors_present(
     query = embedded.embed_query("ВНЖ")
     top = _ids(index.knn(conn, query, ALL, 3, FANOUT))
     index.delete_unit_vectors(conn, top[:2])
-    assert set(_vec_rowids(conn)) == all_ids - set(top[:2])
+    assert set(vec_rowids(conn)) == all_ids - set(top[:2])
     after = _ids(index.knn(conn, query, ALL, 3, FANOUT))
     assert after[0] == top[2]
     assert not set(top[:2]) & set(after)
@@ -578,7 +580,7 @@ async def test_sync_all_embeds_the_units_it_built(
     assert report.new == 3 and report.chats_done == [CHAT]
     assert report.warnings == []
     ids = _unit_ids(conn)
-    assert ids and _vec_rowids(conn) == sorted(ids)
+    assert ids and vec_rowids(conn) == sorted(ids)
     assert db.count_dirty_units(conn) == 0
     assert len(embedder.embedded) == len(ids)
     assert db.get_meta(conn, db.META_EMBED_MODEL) == "fake"
@@ -592,7 +594,7 @@ async def test_sync_all_embeds_the_units_it_built(
     assert report.new == 1 and report.warnings == []
     new_ids = _unit_ids(conn)
     assert not old_open & new_ids
-    assert _vec_rowids(conn) == sorted(new_ids)
+    assert vec_rowids(conn) == sorted(new_ids)
     fresh = new_ids - ids
     assert fresh == _units_with(conn, CHAT, 4)
     assert embedder.embedded == [u.text for u in db.get_units_by_ids(conn, fresh)]
@@ -645,7 +647,7 @@ async def test_a_cancelled_sync_stops_the_embedding_instead_of_detaching_it(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert embedder.aborted
-    assert _vec_rowids(conn) == sorted(_unit_ids(conn))
+    assert vec_rowids(conn) == sorted(_unit_ids(conn))
     with SyncLock(paths):  # released, and only once the worker stopped writing
         pass
 
@@ -713,7 +715,7 @@ def _inspect(paths: Paths) -> tuple[int | None, int, int, int]:
         return (
             db.vec_dim(connection),
             db.count_dirty_units(connection),
-            len(_vec_rowids(connection)),
+            len(vec_rowids(connection)),
             len(_unit_ids(connection)),
         )
     finally:
@@ -843,3 +845,219 @@ def test_knn_date_bounds_are_inclusive_on_the_stored_data(
     )
     assert oldest in _ids(index.knn(conn, query, Filters(until=edge), len(all_units), FANOUT))
     assert index.knn(conn, query, Filters(until=edge - 1), len(all_units), FANOUT) == []
+
+
+# --- query parity -----------------------------------------------------------------------------
+
+
+def _query_embedder(
+    inner: FakeEmbedder | None = None, settings: tuple[object, ...] = ("a",)
+) -> embed.QueryEmbedder:
+    return embed.QueryEmbedder(inner or CountingEmbedder(), settings, 512)
+
+
+def _other_space() -> CountingEmbedder:
+    """The same id and width, other vectors: what another quantization would look like."""
+
+    class Shifted(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [row[1:] + row[:1] for row in super().embed(texts)]
+
+    return Shifted()
+
+
+def _inner(wrapper: embed.QueryEmbedder) -> CountingEmbedder:
+    assert isinstance(wrapper.inner, CountingEmbedder)
+    return wrapper.inner
+
+
+def test_parity_passes_for_the_same_model_and_is_measured_once(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    query = _query_embedder()
+    index.check_query_parity(conn, query)
+    index.check_query_parity(conn, query)
+    (sample,) = _inner(query).batches
+    assert 1 < len(sample) <= index.PARITY_SAMPLE
+    short = [unit for unit in _units(conn).values() if len(unit.text) <= query.sample_chars]
+    units_by_date = sorted(short, key=lambda unit: (unit.date_start, unit.id))
+    assert units_by_date[0].text in sample
+    assert units_by_date[-1].text in sample
+
+
+def test_parity_is_measured_again_for_other_settings_or_another_model(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    index.check_query_parity(conn, _query_embedder())
+    changed = _query_embedder(settings=("b",))
+    index.check_query_parity(conn, changed)
+    assert len(_inner(changed).batches) == 1
+    db.set_meta(conn, db.META_EMBED_MODEL, "another")
+    renamed = _query_embedder()
+    renamed.name = "another"
+    with pytest.raises(index.QueryParityError, match="no vectors"):
+        index.check_query_parity(conn, renamed)
+
+
+def test_parity_fails_with_the_measured_value_and_logs_no_text(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    query = _query_embedder(_other_space())
+    for _ in range(2):
+        with pytest.raises(index.QueryParityError, match=r"mean cosine -?0\.\d{4}"):
+            index.check_query_parity(conn, query)
+    assert len(_inner(query).batches) == 1
+    assert not any(unit.text in caplog.text for unit in _units(conn).values())
+
+
+def test_reembed_forgets_the_parity_results(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    index.check_query_parity(conn, _query_embedder())
+    index.ensure_embedding_space(conn, CountingEmbedder(), reembed=True)
+    keys = conn.execute("SELECT key FROM meta WHERE key LIKE 'query_parity:%'").fetchall()
+    assert keys == []
+
+
+@pytest.mark.parametrize("failing", [True, False])
+def test_a_query_embedder_writes_only_after_a_passed_check(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, failing: bool
+) -> None:
+    conn.execute("UPDATE units SET dirty = 1 WHERE id = (SELECT max(id) FROM units)")
+    query = _query_embedder(_other_space() if failing else None)
+    if failing:
+        with pytest.raises(index.QueryParityError, match="grepogram embed"):
+            index.embed_dirty_units(conn, query)
+        assert db.count_dirty_units(conn) == 1
+    else:
+        assert index.embed_dirty_units(conn, query) == 1
+        assert db.count_dirty_units(conn) == 0
+
+
+def test_a_query_embedder_never_starts_an_index(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    dirty = db.count_dirty_units(conn)
+    query = _query_embedder()
+    with pytest.raises(index.QueryParityError, match="no vectors"):
+        index.embed_dirty_units(conn, query)
+    assert db.count_dirty_units(conn) == dirty
+    assert db.vec_dim(conn) is None
+    assert _inner(query).batches == []
+
+
+def _write_query_config(paths: Paths) -> None:
+    paths.config_file.write_text(
+        CONFIG + '\n[models]\nquery_provider = "local"\nlocal_backend = "onnx"\n'
+        'sync_embedder = "query"\n'
+    )
+
+
+def test_cli_sync_uses_the_query_embedder_and_reembed_the_bulk_one(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = Paths.from_env()
+    paths.ensure_dirs()
+    _write_query_config(paths)
+    paths.session_file.touch()
+    client = _client([tl.message(CHAT, 1, "hello world", sender=1)])
+    monkeypatch.setattr(tg, "make_client", lambda *_: client)
+
+    first = runner.invoke(cli.app, ["sync"])
+    assert first.exit_code == 0, first.output
+    assert "warning: dense index not updated" in first.stderr
+    assert "grepogram embed" in first.stderr
+    assert _inspect(paths) == (None, 1, 0, 1)
+
+    loaded: list[str] = []
+    bulk = embed.load_embedder
+
+    def spy(cfg: Config) -> embed.Embedder:
+        loaded.append("bulk")
+        return bulk(cfg)
+
+    monkeypatch.setattr(embed, "load_embedder", spy)
+    assert runner.invoke(cli.app, ["embed", "--reembed"]).exit_code == 0
+    assert loaded == ["bulk"]
+
+    client.messages[CHAT].append(tl.message(CHAT, 2, "another day", sender=1, date=tl.at(90)))
+    second = runner.invoke(cli.app, ["sync"])
+    assert second.exit_code == 0, second.output
+    assert "warning" not in second.stderr
+    assert loaded == ["bulk"]
+    assert _inspect(paths)[1] == 0
+
+
+def test_parity_samples_the_shortest_units_of_an_index_of_long_ones(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    query = _query_embedder()
+    query.sample_chars = 1
+    index.check_query_parity(conn, query)
+    (sample,) = _inner(query).batches
+    shortest = min(_units(conn).values(), key=lambda unit: (len(unit.text), unit.id))
+    assert shortest.text in sample
+
+
+def _tilted(cosine: float) -> CountingEmbedder:
+    """Every vector turned away from the stored one until their cosine is ``cosine``."""
+
+    class Tilted(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            out = []
+            for row in super().embed(texts):
+                free = row.index(0.0)
+                turned = [cosine * value for value in row]
+                turned[free] = math.sqrt(1 - cosine**2)
+                out.append(turned)
+            return out
+
+    return Tilted()
+
+
+@pytest.mark.parametrize(("cosine", "trusted"), [(0.90, False), (0.97, True)])
+def test_the_parity_threshold_lies_between_wrong_pooling_and_int8(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, cosine: float, trusted: bool
+) -> None:
+    query = _query_embedder(_tilted(cosine))
+    if trusted:
+        index.check_query_parity(conn, query)
+    else:
+        with pytest.raises(index.QueryParityError, match="0.9000"):
+            index.check_query_parity(conn, query)
+
+
+def test_parity_refuses_an_embedder_that_returns_nan(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    class Broken(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[math.nan] * self.dim for _ in texts]
+
+    with pytest.raises(index.QueryParityError, match="nan"):
+        index.check_query_parity(conn, _query_embedder(Broken()))
+
+
+def test_parity_stands_when_its_result_cannot_be_saved(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def busy(*args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "set_meta", busy)
+    index.check_query_parity(conn, _query_embedder())
+
+
+def test_the_reembed_probe_holds_no_stored_text(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    asked: list[list[str]] = []
+
+    class Recording(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            asked.append(list(texts))
+            return super().embed(texts)
+
+    index.ensure_embedding_space(conn, Recording(), reembed=True)
+    assert asked and set(asked[0]) == {index._PROBE_TEXT}

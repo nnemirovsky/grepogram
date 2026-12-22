@@ -8,6 +8,7 @@ import sys
 import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -19,8 +20,12 @@ from grepogram.models import (
     RESEARCH_LIMIT_MAX,
     AccountCfg,
     Config,
+    EmbedProvider,
     MediaCfg,
     ModelsCfg,
+    OcrProvider,
+    RemoteAuth,
+    RerankProvider,
     ResearchCfg,
     ResearchLimits,
     SearchCfg,
@@ -28,6 +33,7 @@ from grepogram.models import (
     TelegramCfg,
 )
 from grepogram.paths import Paths, env_flag
+from grepogram.remote import is_private_host
 from tests.conftest import file_mode
 
 
@@ -514,6 +520,17 @@ def test_media_rejects_wrong_types(text: str, key: str, expected: str) -> None:
 
 
 @pytest.mark.parametrize("value", [0, -1])
+def test_embed_batch_rejects_non_positive(value: int) -> None:
+    with pytest.raises(ConfigError, match=r"invalid value for models\.embed_batch: .*positive"):
+        config.loads(f"[models]\nembed_batch = {value}\n")
+
+
+def test_embed_batch_defaults_to_what_tei_takes() -> None:
+    assert config.loads("").models.embed_batch == 32
+    assert config.loads("[models]\nembed_batch = 8\n").models.embed_batch == 8
+
+
+@pytest.mark.parametrize("value", [0, -1])
 def test_media_max_download_mb_rejects_non_positive(value: int) -> None:
     """Downloading nothing is what `enabled = false` says; a zero cap would say it by accident."""
     with pytest.raises(ConfigError, match=r"invalid value for media\.max_download_mb: .*positive"):
@@ -525,6 +542,216 @@ def test_media_is_a_known_section_with_its_own_unknown_key_hint() -> None:
     with pytest.raises(ConfigError, match=r"unknown key: media\.nope") as caught:
         config.loads("[media]\nnope = 1\n")
     assert caught.value.hint is not None and "[media]" in caught.value.hint
+
+
+# --- remote models ---------------------------------------------------------------------------
+
+PUBLIC = "https://api.example.com/v1"
+REMOTE_KINDS = [
+    pytest.param("models", "embed", "openai", "embed_dim = 1024\n", id="embed"),
+    pytest.param("models", "rerank", "cohere", "", id="rerank"),
+    pytest.param("media", "ocr", "azure", "", id="ocr"),
+]
+
+
+def _remote(
+    section: str, kind: str, provider: str, extra: str, endpoint: str = PUBLIC, key: str = "KEY"
+) -> str:
+    """The config text of one remote model."""
+    return (
+        f"[{section}]\n"
+        f'{kind}_provider = "{provider}"\n'
+        f'{kind}_endpoint = "{endpoint}"\n'
+        f'{kind}_api_key_env = "{key}"\n'
+        f"{extra}"
+    )
+
+
+def test_every_model_is_local_and_unconfirmed_by_default(paths: Paths) -> None:
+    old = "[models]\nembed = 'BAAI/bge-m3'\n[media]\nocr = true\n"
+    for cfg in (Config(), config.loads(""), config.loads(TEMPLATE), config.loads(old)):
+        assert cfg == Config()
+        assert cfg.models.embed_provider == cfg.models.rerank_provider == "local"
+        assert cfg.media.ocr_provider == "local"
+        assert cfg.models.embed_consent == cfg.models.rerank_consent == cfg.media.ocr_consent == ""
+    config.save(Config(), paths)
+    assert config.load(paths) == Config()
+
+
+def test_every_provider_and_auth_style_parses() -> None:
+    for provider in get_args(EmbedProvider):
+        cfg = config.loads(_remote("models", "embed", provider, "embed_dim = 1024\n"))
+        assert cfg.models.embed_provider == provider
+    for provider in get_args(RerankProvider):
+        cfg = config.loads(_remote("models", "rerank", provider, ""))
+        assert cfg.models.rerank_provider == provider
+    for provider in get_args(OcrProvider):
+        assert config.loads(_remote("media", "ocr", provider, "")).media.ocr_provider == provider
+    for auth in get_args(RemoteAuth):
+        cfg = config.loads(f"[models]\nembed_auth = '{auth}'\nrerank_auth = '{auth}'\n")
+        assert cfg.models.embed_auth == cfg.models.rerank_auth == auth
+
+
+def test_remote_settings_round_trip_through_save_and_load(paths: Paths) -> None:
+    cfg = Config(
+        models=ModelsCfg(
+            embed="text-embedding-3-large",
+            embed_provider="openai",
+            embed_endpoint="https://res.openai.azure.com/openai/v1",
+            embed_api_key_env="AZURE_KEY",
+            embed_auth="api-key",
+            embed_dim=1024,
+            embed_send_dimensions=True,
+            embed_consent="abc",
+            rerank_provider="tei",
+            rerank_endpoint="http://tei:8080",
+            rerank_api_key_env="TEI_KEY",
+            rerank_auth="api-key",
+            rerank_consent="def",
+        ),
+        media=MediaCfg(
+            ocr_provider="azure",
+            ocr_endpoint="https://res.cognitiveservices.azure.com",
+            ocr_api_key_env="OCR_KEY",
+            ocr_consent="ghi",
+        ),
+    )
+    config.save(cfg, paths)
+    assert config.load(paths) == cfg
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "allowed"),
+    [
+        ("models", "embed_provider", "local, openai"),
+        ("models", "embed_auth", "bearer, api-key"),
+        ("models", "rerank_provider", "local, cohere, tei, jev"),
+        ("models", "rerank_auth", "bearer, api-key"),
+        ("media", "ocr_provider", "local, azure"),
+    ],
+)
+@pytest.mark.parametrize("value", ["'nope'", "''", "'LOCAL'", "1", "true", "['local']"])
+def test_a_value_outside_the_choices_lists_them(
+    section: str, key: str, allowed: str, value: str
+) -> None:
+    pattern = rf"invalid value for {section}\.{key}: expected one of {allowed}, got "
+    with pytest.raises(ConfigError, match=pattern):
+        config.loads(f"[{section}]\n{key} = {value}\n")
+
+
+@pytest.mark.parametrize(("section", "kind", "provider", "extra"), REMOTE_KINDS)
+def test_a_remote_provider_needs_an_endpoint(
+    section: str, kind: str, provider: str, extra: str
+) -> None:
+    with pytest.raises(ConfigError, match=rf"{section}\.{kind}_endpoint is missing"):
+        config.loads(_remote(section, kind, provider, extra, endpoint=""))
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["api.example.com/v1", "ftp://api.example.com", "https://", "https://[bad/", "https://h:99999"],
+)
+def test_an_endpoint_must_be_an_http_url(endpoint: str) -> None:
+    with pytest.raises(ConfigError, match=r"models\.rerank_endpoint: expected an http:// or"):
+        config.loads(_remote("models", "rerank", "tei", "", endpoint=endpoint))
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "why"),
+    [
+        ("https://someuser:hunter2@api.example.com/v1", "credentials"),
+        ("https://hunter2@api.example.com/v1", "credentials"),
+        ("http://someuser:hunter2@tei:8080", "credentials"),
+        ("https://api.example.com/v1?key=hunter2", "query string"),
+        ("https://api.example.com/v1?", "query string"),
+        ("https://api.example.com/v1#hunter2", "fragment"),
+    ],
+)
+def test_an_endpoint_holds_nothing_but_the_base_url(endpoint: str, why: str) -> None:
+    with pytest.raises(ConfigError, match=rf"models\.rerank_endpoint: .*{why}") as caught:
+        config.loads(_remote("models", "rerank", "tei", "", endpoint=endpoint))
+    said = f"{caught.value} {caught.value.hint}"
+    assert "hunter2" not in said and "someuser" not in said
+
+
+@pytest.mark.parametrize(("section", "kind", "provider", "extra"), REMOTE_KINDS)
+def test_a_public_host_needs_https_and_a_key(
+    section: str, kind: str, provider: str, extra: str
+) -> None:
+    config.loads(_remote(section, kind, provider, extra))
+    with pytest.raises(ConfigError, match=rf"{section}\.{kind}_endpoint: .* https://") as caught:
+        config.loads(_remote(section, kind, provider, extra, endpoint="http://api.example.com/v1"))
+    assert caught.value.hint == config.PRIVATE_HOST_HINT
+    with pytest.raises(ConfigError, match=rf"{section}\.{kind}_api_key_env is missing") as caught:
+        config.loads(_remote(section, kind, provider, extra, key=""))
+    assert caught.value.hint == config.PRIVATE_HOST_HINT
+
+
+PRIVATE_URLS = [
+    "http://localhost:8080/v1",
+    "http://127.0.0.1:8080",
+    "http://127.8.8.8",
+    "http://[::1]:8080",
+    "http://tei",
+    "http://tei-embed_1:80/v1",
+    "http://TEI",
+    "http://homeserver.tail1234.ts.net:8080",
+    "http://100.64.0.1",
+    "http://100.127.255.254",
+    "http://10.1.2.3",
+    "http://172.16.0.1",
+    "http://172.31.255.254",
+    "http://192.168.1.1",
+]
+
+
+@pytest.mark.parametrize("url", PRIVATE_URLS)
+def test_a_private_host_needs_neither_https_nor_a_key(url: str) -> None:
+    assert is_private_host(url)
+    cfg = config.loads(_remote("models", "rerank", "tei", "", endpoint=url, key=""))
+    assert cfg.models.rerank_endpoint == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.example.com",
+        "http://8.8.8.8",
+        "http://134744072",  # 8.8.8.8 as one number, not a single-label name
+        "http://0x08080808",
+        "http://100.63.255.255",
+        "http://100.128.0.1",
+        "http://172.32.0.1",
+        "http://192.169.0.1",
+        "http://[2001:db8::1]",
+        "http://ts.net",
+        "http://evil-ts.net",
+        "http://box.ts.net.evil.com",
+        "http://localhost.evil.com",
+        "http://localhost@evil.com",
+        "http://evil\u3002com",  # an ideographic full stop, which IDNA reads as a dot
+        "http://evil%2ecom",
+        "http://[bad",
+        "http://",
+        "",
+        "tei",
+    ],
+)
+def test_any_other_host_is_public(url: str) -> None:
+    assert not is_private_host(url)
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_a_remote_embedder_needs_its_vector_width(value: int) -> None:
+    text = _remote("models", "embed", "openai", f"embed_dim = {value}\n")
+    with pytest.raises(ConfigError, match=r"invalid value for models\.embed_dim: .*positive"):
+        config.loads(text)
+
+
+def test_a_local_provider_leaves_the_remote_settings_unchecked() -> None:
+    """Switching back to ``local`` must not require clearing what the remote one was given."""
+    text = _remote("models", "embed", "local", "", endpoint="http://api.example.com", key="")
+    assert config.loads(text).models.embed_provider == "local"
 
 
 # --- [research] ------------------------------------------------------------------------------
@@ -813,3 +1040,50 @@ def test_write_private_cleans_up_when_writing_fails(
         config.write_private(paths.config_file, "new")
     assert paths.config_file.read_text() == "original"
     assert list(paths.config_file.parent.iterdir()) == [paths.config_file]
+
+
+# --- query and sync embedders -----------------------------------------------------------------
+
+
+def test_the_query_and_sync_embedders_default_to_the_bulk_one() -> None:
+    models = Config().models
+    assert (models.query_provider, models.local_backend, models.onnx_file) == ("same", "torch", "")
+    assert models.sync_embedder == "bulk"
+
+
+def test_a_local_query_embedder_with_onnx_and_query_sync_loads() -> None:
+    cfg = config.loads(
+        '[models]\nquery_provider = "local"\nlocal_backend = "onnx"\n'
+        'onnx_file = "/models/bge/model_qint8.onnx"\nsync_embedder = "query"\n'
+    )
+    assert cfg.models.local_backend == "onnx"
+    assert config.loads(config.dumps(cfg)) == cfg
+
+
+def test_the_query_sync_embedder_needs_a_local_query_provider() -> None:
+    with pytest.raises(config.ConfigError, match="query_provider"):
+        config.loads('[models]\nsync_embedder = "query"\n')
+
+
+@pytest.mark.parametrize("key", ["query_provider", "local_backend", "sync_embedder"])
+def test_unknown_embedder_choices_are_refused(key: str) -> None:
+    with pytest.raises(config.ConfigError, match=f"models.{key}: expected one of"):
+        config.loads(f'[models]\n{key} = "gpu"\n')
+
+
+@pytest.mark.parametrize(("section", "kind"), [("models", "embed"), ("media", "ocr")])
+@pytest.mark.parametrize("endpoint", [PUBLIC, "http://localhost:8080/v1"])
+def test_a_key_in_place_of_the_variable_name_is_refused_without_echoing_it(
+    section: str, kind: str, endpoint: str
+) -> None:
+    provider = "openai" if kind == "embed" else "azure"
+    extra = "embed_dim = 8\n" if kind == "embed" else ""
+    text = _remote(section, kind, provider, extra, endpoint, key="sk-SECRET123")
+    with pytest.raises(ConfigError, match=rf"{section}\.{kind}_api_key_env") as caught:
+        config.loads(text)
+    assert "SECRET123" not in f"{caught.value} {caught.value.hint}"
+
+
+def test_httpx_never_logs_a_request_url(tmp_path: Path) -> None:
+    setup_logging(Paths.under(tmp_path), "DEBUG")
+    assert logging.getLogger("httpx").level >= logging.WARNING

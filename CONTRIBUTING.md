@@ -22,8 +22,9 @@ build and Apple's system Python are compiled without `--enable-loadable-sqlite-e
 same reason.
 
 `--all-extras` brings `dense` (torch and sentence-transformers, plus about 4.5 GB of models on
-first use) and `media` (pypdf, python-docx, and pyobjc's Vision bindings on macOS).
-`--all-groups` brings the `dev` group the suite needs. CI installs neither extra — only
+first use), `media` (pypdf, python-docx, and pyobjc's Vision bindings on macOS) and `onnx` (ONNX
+Runtime, onnx and transformers, for a local query embedder without torch).
+`--all-groups` brings the `dev` group the suite needs. CI installs none of the extras — only
 `uv sync --locked --group dev` — which is why every test runs against fakes and why anything the
 tests import has to be in `dev` as well as in its extra.
 
@@ -60,11 +61,15 @@ Run it after any change to embedding, reranking or the index. If a model is miss
 cache, fetch it first — `HF_HUB_OFFLINE=1` is what keeps the run from reaching the network on its
 own.
 
+A change to ranking, or a new reranker or query embedder, is measured with
+`python -m grepogram.search_eval` over an index of your own; the README describes the query file and
+the commands under [Rerankers](README.md#rerankers). Keep the query file out of the repository.
+
 ## Tests never reach the network
 
-No test may talk to Telegram, to Hugging Face, or to the filesystem outside its own `tmp_path`.
-This is not a style preference: it is what lets the suite run on a fresh checkout with no Telegram
-account, no API keys and no models downloaded.
+No test may talk to Telegram, to Hugging Face, to a remote model, or to the filesystem outside its
+own `tmp_path`. This is not a style preference: it is what lets the suite run on a fresh checkout
+with no Telegram account, no API keys and no models downloaded.
 
 - `tests/fakes.py` holds `FakeClient`, driven by in-memory fixtures, and the builders for the
   Telethon entities it yields. A feature that talks to Telegram grows `FakeClient` rather than a
@@ -74,6 +79,8 @@ account, no API keys and no models downloaded.
 - An autouse fixture sets `GREPOGRAM_FAKE_MODELS=1`, so `embed.load_embedder` and
   `rerank.load_reranker` return the fakes. Tests of the real loaders unset it themselves and stub
   `torch` / `sentence_transformers` through `sys.modules`.
+- A remote model is tested through `httpx.MockTransport`, which its class takes as `transport`;
+  sample answers live in `tests/fixtures/remote/`.
 - The `tmp_home` fixture points `GREPOGRAM_HOME` at a `tmp_path` subdirectory, so no test touches
   `~/.config/grepogram`.
 - The autouse `no_terminal` fixture points the CLI's confirmation terminal at a path nothing
@@ -112,8 +119,8 @@ The scope is required. One logical change per commit. No `Co-Authored-By` or oth
   meaning: a change to the MCP `INSTRUCTIONS` or to a CLI JSON shape the skills read is mirrored
   in `plugin/skills/*` by hand.
 - A plugin `allowed-tools` entry for a command that changes something: `research approve`, `run`
-  or `exclude`, `accounts rm`, `leave`, `sources add`, a config edit, an install or the MCP
-  registration. Those keep the normal permission prompt.
+  or `exclude`, `accounts rm`, `leave`, `models remote` or `local`, `sources add`, a config edit, an
+  install or the MCP registration. Those keep the normal permission prompt.
 - A raised CLI floor (`grepogram >= X.Y.Z` in the skills and commands) without a skill that needs
   the newer CLI surface. It is one phrase per file, all equal, never above `__version__`.
 - A plugin hook script that sources another file, uses a heredoc, installs anything or prints
@@ -127,9 +134,12 @@ The scope is required. One logical change per commit. No `Co-Authored-By` or oth
 - Addressing Telegram or building a link with `chat.id`. That is the index row, which a private
   chat of a second account holds under a synthetic id; Telegram's id is `chat.peer_id`.
 - A confirmation not bound to the exact summary shown: a bare `--yes`, an `approve=true`, or a
-  confirmation read from stdin. Research approvals, `accounts rm` and `leave` confirm either with
-  the code typed back on the controlling terminal, through the MCP client's dialog, or with the
-  `--confirm` / `confirm` token of the summary that was printed (`grepogram/consent.py`).
+  confirmation read from stdin. Research approvals, `accounts rm`, `leave` and `models remote`
+  confirm either with the code typed back on the controlling terminal, through the MCP client's
+  dialog (research approvals only), or with the `--confirm` / `confirm` token of the summary that
+  was printed (`grepogram/consent.py`).
+- A remote model that sends anything before `remote.confirmed` says so, whose client is built
+  without `remote.consent_guard`, or whose errors carry a piece of a request or an answer.
 - A writer in `db.py` outside `db.transaction(conn)`.
 - A file that ends with a trailing blank line, or without a newline.
 

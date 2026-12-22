@@ -22,6 +22,7 @@ from typer.testing import CliRunner
 
 from grepogram import accounts, cli, db, index, search, sources, sync, tg, units
 from grepogram.config import ConfigError
+from grepogram.embed import FakeEmbedder
 from grepogram.models import (
     DEFAULT_ACCOUNT,
     AccountRow,
@@ -39,6 +40,7 @@ from grepogram.models import (
 from grepogram.paths import Paths
 from grepogram.sync import SyncBudget, SyncInProgress, SyncLock
 from tests.fakes import (
+    DyingEndpoint,
     FakeClient,
     FakeWorld,
     make_channel,
@@ -46,6 +48,7 @@ from tests.fakes import (
     make_folder,
     make_group,
     make_user,
+    openai_embedder,
 )
 from tests.fixtures import tl
 
@@ -5656,3 +5659,42 @@ async def test_recapture_resumes_after_its_budget_and_skips_an_import(
 async def test_recapture_holds_the_sync_lock(conn: sqlite3.Connection, paths: Paths) -> None:
     with SyncLock(paths), pytest.raises(SyncInProgress):
         await _recapture(_client(), conn, paths, _cfg(ARG_SOURCE))
+
+
+# --- a failing remote embedder ----------------------------------------------------------------
+
+
+async def test_an_endpoint_failure_ends_the_embedding_and_the_next_run_finishes_it(
+    conn: sqlite3.Connection, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history = [
+        tl.text_message(ARG_ID, n, f"сообщение {n}", date=dt.datetime(2024, n, 1, tzinfo=dt.UTC))
+        for n in (1, 2, 3)
+    ]
+    client = _client(messages={ARG_ID: history})
+    cfg = _cfg(Source(chat="@arg_chat"))
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    await _run(client, conn, paths, cfg)
+    units_total = db.count_dirty_units(conn)
+    assert units_total >= 2
+
+    async with tg.connected(client):
+        report = await sync.sync_all(
+            {DEFAULT_ACCOUNT: client},
+            conn,
+            cfg,
+            paths,
+            SyncBudget(None),
+            openai_embedder(DyingEndpoint(1)),
+        )
+
+    pending = units_total - 1
+    assert db.count_dirty_units(conn) == pending
+    assert report.warnings == [
+        "embedding stopped: tei: HTTP 503; check the endpoint (`grepogram models "
+        f"status`) and try again; {pending} units are not embedded yet, run `grepogram embed` "
+        "or sync again"
+    ]
+    assert not conn.in_transaction
+    assert index.embed_dirty_units(conn, FakeEmbedder()) == pending
+    assert db.count_dirty_units(conn) == 0
