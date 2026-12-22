@@ -1564,6 +1564,7 @@ def test_instructions_carry_the_playbook() -> None:
     assert "`research_start`" in text and "`research_approve`" in text
     assert "show the user that summary verbatim" in text
     assert "never confirm on your own judgement" in text
+    assert "always over HTTP" in text and "permission prompt" in text
     assert "forwards and copies of one post are one source" in text
     assert "not independent confirmation" in text
     assert "Name the account a claim came through" in text
@@ -2482,6 +2483,53 @@ async def test_research_approve_over_a_session_without_elicitation_confirms_by_t
     assert confirmed.structuredContent["approved"] is True
     (grant,) = _grants(paths)
     assert (grant.via, grant.summary) == ("confirm", asked.structuredContent["summary"])
+
+
+async def test_research_approve_over_stateless_http_confirms_by_token_alone(
+    researching: FakeClient, paths: Paths
+) -> None:
+    """Each call is a session of its own, so even a client that declared elicitation gets no
+    dialog: the summary and its token, a grant for that token, and a refusal once it is stale."""
+    await _discovered()
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, TOKEN)
+    elicitation = {**INIT, "capabilities": {"elicitation": {"form": {}}}}
+
+    async def approve(request_id: int, **extra: str) -> dict[str, Any]:
+        arguments = {"session_id": 1, "items": ["1"], **extra}
+        call = _rpc("tools/call", request_id, name="research_approve", arguments=arguments)
+        status, _, body = await _request(app, call)
+        assert status == 200
+        reply = _sse(body)
+        assert not reply["result"].get("isError")
+        result: dict[str, Any] = reply["result"]["structuredContent"]
+        return result
+
+    async with server.session_manager.run():
+        status, _, _ = await _request(app, _rpc("initialize", 1, **elicitation))
+        assert status == 200
+        asked = await approve(2)
+        assert asked["approved"] is False and asked["needs_confirmation"] is True
+        assert "error" not in asked and asked["summary"].startswith("Research session 1")
+        assert _grants(paths) == [], "asking grants nothing"
+
+        wrong = await approve(3, confirm="0" * 12)
+        rdb = research_db.open_store(paths)
+        try:
+            research_db.update_candidate(rdb, 1, title="Tbilisi flats, renamed")
+        finally:
+            rdb.close()
+        stale = await approve(4, confirm=asked["confirm"])
+        for refused in (wrong, stale):
+            assert refused["approved"] is False and "does not match" in refused["error"]
+        assert stale["confirm"] != asked["confirm"] and "renamed" in stale["summary"]
+        assert _grants(paths) == []
+
+        confirmed = await approve(5, confirm=stale["confirm"])
+
+    assert confirmed["approved"] is True
+    (grant,) = _grants(paths)
+    assert (grant.via, grant.summary) == ("confirm", stale["summary"])
 
 
 async def test_only_a_summary_bound_token_stands_in_for_a_dialog(state: tools.AppState) -> None:

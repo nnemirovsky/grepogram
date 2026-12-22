@@ -49,12 +49,14 @@ The ``research_*`` tools drive :mod:`grepogram.research` over ``research.db``
 (:meth:`AppState.research_store`) and answer with the documents ``grepogram research … --json``
 prints. Each refuses while ``[research] enabled`` is false. ``research_approve`` puts the exact
 :func:`~grepogram.research.approval_summary` to the user: through MCP elicitation when the client
-can show a dialog, granting (``via="elicitation"``) only on an accepted answer whose ``approve``
-is ``true``; otherwise it answers with the summary and a ``confirm`` token bound to it
+can show a dialog (stdio only), granting (``via="elicitation"``) only on an accepted answer whose
+``approve`` is ``true``; otherwise it answers with the summary and a ``confirm`` token bound to it
 (:mod:`grepogram.consent`), and a second call with that token grants (``via="confirm"``). The
 token only binds the confirmation to exactly what was shown; the agent is expected to show the
 user the summary and confirm on their say-so, and a token whose summary no longer matches is
-refused. A client with a dialog cannot use the token.
+refused. A client with a dialog cannot use the token. Over HTTP there is no dialog — a stateless
+call carries no client capabilities — so the token path is the only one there, and the client's
+permission prompt on ``research_approve`` is the human gate.
 """
 
 import argparse
@@ -170,8 +172,10 @@ which accounts), `authorized`; tell the \
 user what was found and why, and ask which to approve (only a candidate an online \
 `research_discover` probed can be approved; one found offline or past `probe_limit` needs \
 another online discover first); `research_approve` either shows the user the \
-exact summary in a dialog, or answers with `needs_confirmation`, the `summary` and a `confirm` \
-token — then show the user that summary verbatim, and only when they agree call \
+exact summary in a dialog, or — where the client has none, and always over HTTP — answers with \
+`needs_confirmation`, the `summary` and a `confirm` token (not proof that anyone agreed: the \
+client's permission prompt on `research_approve` is the human gate there) — \
+then show the user that summary verbatim, and only when they agree call \
 `research_approve` again with the same `items` and `confirm` (a token whose summary changed is \
 refused with a fresh one; never confirm on your own judgement); \
 `research_run`; analyse what it fetched with `search`, `thread` and `context`; `research_stop` \
@@ -1316,11 +1320,13 @@ async def research_approve(
     when the user asks for that —, `global_search` / `paid_search` for the session.
 
     `summary` in the result is the exact text being approved: each target, the account,
-    membership, every action in words, that an added source is ongoing. A client with form
-    elicitation shows it to the user in a dialog and only their answer there grants anything
-    (`confirm` is refused on such a client). A client without one answers with
-    `needs_confirmation=true`, the `summary`, a `confirm` token bound to that exact summary and
-    the equivalent shell `command`: show the user the summary as written, and only after they
+    membership, every action in words, that an added source is ongoing. Over stdio, a client
+    with form elicitation shows it to the user in a dialog and only their answer there grants
+    anything (`confirm` is refused on such a client). For a client without one, and for every
+    client over HTTP, where there is no dialog, the result carries `needs_confirmation=true`, the
+    `summary`, a `confirm` token bound to that exact summary and the equivalent shell `command`
+    (for the machine the server runs on); the client's permission prompt on this tool is then the
+    human gate. Show the user the summary as written, and only after they
     agree call this again with the same `items` and `confirm` — a token whose summary no longer
     matches (a probe changed a candidate, other items) is refused with the fresh summary and
     token. `approved=true` comes with `grants`; `approved=false` means nothing was granted
