@@ -33,6 +33,10 @@ dense = ["sentence-transformers", "torch"]
 # only, so OCR is simply absent elsewhere and its media is marked unsupported rather than failing.
 media = ["pypdf", "python-docx", "pyobjc-framework-Vision; sys_platform == 'darwin'"]
 
+# ONNX Runtime on the CPU for a local query embedder (`[models] local_backend = "onnx"`), run
+# without sentence-transformers or torch; `onnx` is what quantizing a model needs.
+onnx = ["onnxruntime", "onnx", "transformers"]
+
 [project.scripts]
 grepogram = "grepogram.cli:app"
 grepogram-mcp = "grepogram.mcp:main"
@@ -76,6 +80,11 @@ module = [
     "pypdf.*",
     "docx",
     "docx.*",
+    "huggingface_hub",
+    "onnxruntime",
+    "onnxruntime.*",
+    "transformers",
+    "transformers.*",
     "Vision",
     "Quartz",
 ]

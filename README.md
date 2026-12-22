@@ -793,6 +793,10 @@ embed_auth = "bearer"                  # bearer | api-key
 embed_dim = 0                          # vector width; required for a remote embedder
 embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
 embed_consent = ""                     # written by `grepogram models remote`, never by hand
+query_provider = "same"                # same (the bulk embedder) | local (same model, here)
+local_backend = "torch"                # torch | onnx (CPU; needs the `onnx` extra)
+onnx_file = ""                         # ONNX file in the `embed` repo, or an absolute path
+sync_embedder = "bulk"                 # bulk | query (needs query_provider = "local")
 rerank_provider = "local"              # local | cohere | tei | jev
 rerank_endpoint = ""
 rerank_api_key_env = ""
@@ -876,6 +880,10 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.embed_dim` | vector width of a remote embedder, required for one; the local model knows its own |
 | `models.embed_send_dimensions` | also send `embed_dim` as `dimensions`, which `text-embedding-3-*` accepts and other models reject |
 | `models.embed_consent`, `models.rerank_consent` | the record of your confirmation to use that remote model, written by `grepogram models remote`; do not edit it by hand |
+| `models.query_provider` | what embeds a search query: `same` (the bulk embedder, `embed_provider`) or `local`, a copy of the `embed` model on this machine, so queries never leave it |
+| `models.local_backend` | how that local copy runs: `torch`, or `onnx` (ONNX Runtime on the CPU; `uv sync --extra onnx`) |
+| `models.onnx_file` | the ONNX file of the `onnx` backend, with its tokenizer beside it: a file in the `embed` repository (`onnx/model.onnx` when empty), or an absolute path to a copy of your own, such as an int8 one (see below) |
+| `models.sync_embedder` | who embeds what a sync or an import adds: `bulk` or `query` (the latter needs `query_provider = "local"`) |
 | `search.k` | default number of hits for the CLI |
 | `search.rrf_k` | the constant in `1 / (rrf_k + rank)` |
 | `search.rerank_top` | how many fused candidates the cross-encoder re-scores; each retrieval list is fetched `max(k, rerank_top)` deep |
@@ -914,6 +922,35 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `sources[].account` | the account that fetches the source: `default` when omitted, otherwise a name listed under `[[accounts]]`. A source of another account has the id `<account>/chat:…` or `<account>/folder:…`, so two accounts can each list the same `chat` value |
 | `sources[].since` | `YYYY-MM-DD`; history before this date is skipped on the first sync of the chat |
 | `sources[].comments` | channels only: index the comment threads of the linked discussion group as well; on a folder source it applies to every channel in the folder. The comments are stored under the group, each naming the channel and the post it hangs under; a source that lists the group itself (the folder holding both, or a `chat` entry) indexes its whole history on top, and the two share one set of rows |
+
+#### A local query embedder
+
+With `query_provider = "local"` queries are embedded on this machine while `grepogram embed` uses the bulk embedder. Both use the one model id in `models.embed`. Before trusting the local copy grepogram embeds about eight stored units with it and compares them with their stored vectors; below a mean cosine of 0.98 dense search turns off with the measured value in the warning, and with `sync_embedder = "query"` a sync leaves its units for `grepogram embed`.
+
+`BAAI/bge-m3` ships no int8 ONNX file (only the full-precision `onnx/model.onnx`), so make one once. This downloads the ONNX files (2.3 GB) into a directory of your own, not the Hugging Face cache, and quantizes them with ONNX Runtime's dynamic quantization; `original/` can be deleted afterwards:
+
+```bash
+uv run --extra onnx python - <<'PY'
+from pathlib import Path
+
+from huggingface_hub import snapshot_download
+from onnxruntime.quantization import QuantType, quantize_dynamic
+from transformers import AutoTokenizer
+
+out = Path("~/.cache/grepogram/bge-m3-onnx").expanduser()
+snapshot_download("BAAI/bge-m3", allow_patterns=["onnx/*"], local_dir=out / "original")
+source = out / "original" / "onnx"
+quantize_dynamic(source / "model.onnx", out / "model_qint8.onnx", weight_type=QuantType.QInt8)
+AutoTokenizer.from_pretrained(source).save_pretrained(out)
+PY
+```
+
+```ini
+[models]
+query_provider = "local"
+local_backend = "onnx"
+onnx_file = "~/.cache/grepogram/bge-m3-onnx/model_qint8.onnx"
+```
 
 `GREPOGRAM_HOME=<dir>` puts every file (`config.toml`, `config.lock`, `session.session`,
 `sessions/`, `index.db`, `research.db`, `sync.lock`, `logs/`) under one directory; the tests use it. `GREPOGRAM_FAKE_MODELS=1`

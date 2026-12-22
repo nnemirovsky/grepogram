@@ -2427,3 +2427,26 @@ def test_state_keeps_a_failed_load_until_the_settings_change(
         with pytest.raises(ModelUnavailable):
             state.load_reranker(current)
     assert loads == [cfg.models.rerank, "another"]
+
+
+def test_state_gives_each_side_its_own_embedder(
+    bind: Callable[..., tools.AppState], paths: Paths
+) -> None:
+    state = bind()
+
+    def saved(**changes: Any) -> Config:
+        state.save_config(replace(CFG, models=replace(CFG.models, **changes)))
+        return state.config()
+
+    same = saved()
+    assert state.load_query_embedder(same) is state.load_embedder(same)
+    assert state.embedder() is state.load_embedder(same)
+
+    split = saved(query_provider="local", local_backend="onnx")
+    query = state.load_query_embedder(split)
+    assert isinstance(query, embed.QueryEmbedder)
+    assert state.load_query_embedder(split) is query
+    assert state.embedder() is state.load_embedder(split)
+
+    saved(query_provider="local", local_backend="onnx", sync_embedder="query")
+    assert state.embedder() is query

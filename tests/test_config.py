@@ -1029,3 +1029,32 @@ def test_write_private_cleans_up_when_writing_fails(
         config.write_private(paths.config_file, "new")
     assert paths.config_file.read_text() == "original"
     assert list(paths.config_file.parent.iterdir()) == [paths.config_file]
+
+
+# --- query and sync embedders -----------------------------------------------------------------
+
+
+def test_the_query_and_sync_embedders_default_to_the_bulk_one() -> None:
+    models = Config().models
+    assert (models.query_provider, models.local_backend, models.onnx_file) == ("same", "torch", "")
+    assert models.sync_embedder == "bulk"
+
+
+def test_a_local_query_embedder_with_onnx_and_query_sync_loads() -> None:
+    cfg = config.loads(
+        '[models]\nquery_provider = "local"\nlocal_backend = "onnx"\n'
+        'onnx_file = "/models/bge/model_qint8.onnx"\nsync_embedder = "query"\n'
+    )
+    assert cfg.models.local_backend == "onnx"
+    assert config.loads(config.dumps(cfg)) == cfg
+
+
+def test_the_query_sync_embedder_needs_a_local_query_provider() -> None:
+    with pytest.raises(config.ConfigError, match="query_provider"):
+        config.loads('[models]\nsync_embedder = "query"\n')
+
+
+@pytest.mark.parametrize("key", ["query_provider", "local_backend", "sync_embedder"])
+def test_unknown_embedder_choices_are_refused(key: str) -> None:
+    with pytest.raises(config.ConfigError, match=f"models.{key}: expected one of"):
+        config.loads(f'[models]\n{key} = "gpu"\n')

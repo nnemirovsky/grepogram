@@ -869,3 +869,29 @@ def test_a_degenerate_spread_does_not_reorder_by_reactions_alone(
         _bonus_search(conn, _weighted(0.0), MarkerReranker(FLAT)).hits
     )
     assert _markers(_bonus_search(conn, _weighted(0.05), MarkerReranker(hairline)).hits) == order
+
+
+# --- a local query embedder -------------------------------------------------------------------
+
+
+def test_a_query_embedder_that_fails_parity_leaves_lexical_hits_and_a_warning(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
+) -> None:
+    class Shifted(FakeEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [row[1:] + row[:1] for row in super().embed(texts)]
+
+    other = Shifted()
+    query = embed.QueryEmbedder(other, ("x",), 512)
+
+    result = search.search(conn, CFG, "Recoleta", ALL, embedder=query, rerank=False)
+
+    assert result.hits
+    assert any("mean cosine" in warning for warning in result.warnings)
+
+
+def test_a_query_embedder_that_passes_parity_answers_dense_search(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
+) -> None:
+    query = embed.QueryEmbedder(FakeEmbedder(), ("x",), 512)
+    assert search.dense_units(conn, CFG, "Recoleta", ALL, 5, query)

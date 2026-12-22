@@ -33,7 +33,10 @@ the table (:func:`check_embedding_space` is the read-only half search runs befor
 single KNN over-fetched :data:`KNN_OVERFETCH` times deeper and drops the other chats afterwards.
 """
 
+import hashlib
+import json
 import logging
+import math
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -42,7 +45,7 @@ from typing import Protocol
 import sqlite_vec
 
 from grepogram import db
-from grepogram.embed import Embedder
+from grepogram.embed import Embedder, QueryEmbedder
 from grepogram.models import ChatRow, Filters, MessageRow
 from grepogram.stem import stem_text
 from grepogram.units import UnitDelta, extracted_line
@@ -63,6 +66,15 @@ _VEC_DELETE = f"DELETE FROM {db.VEC_TABLE} WHERE rowid = ?"
 
 class EmbeddingSpaceMismatch(Exception):
     """The stored vectors come from another model or width than the configured embedder."""
+
+
+class QueryParityError(EmbeddingSpaceMismatch):
+    """A local query embedder could not be shown to write into the stored vector space."""
+
+
+QUERY_PARITY_MIN = 0.98
+"""The mean cosine a query embedder's vectors must reach against the stored ones."""
+PARITY_SAMPLE = 8
 
 
 class Budget(Protocol):
@@ -253,6 +265,88 @@ def check_embedding_space(conn: sqlite3.Connection, embedder: Embedder) -> None:
         )
 
 
+def check_query_parity(conn: sqlite3.Connection, embedder: Embedder) -> None:
+    """Raise :class:`QueryParityError` unless ``embedder`` may be trusted with the stored space.
+
+    A no-op for anything but a :class:`~grepogram.embed.QueryEmbedder`. The model id names the
+    space, but cannot tell another quantization, revision or normalisation apart, so about
+    :data:`PARITY_SAMPLE` stored units, old and recent, are embedded again through the document
+    path (the stored text is exactly what was embedded) and their mean cosine with the stored
+    vectors has to reach :data:`QUERY_PARITY_MIN`. The measured value is kept in ``meta`` under
+    the settings it was measured with; an index without vectors gives nothing to compare with,
+    which fails and is not kept.
+    """
+    if not isinstance(embedder, QueryEmbedder):
+        return
+    check_embedding_space(conn, embedder)
+    stored_model = db.get_meta(conn, db.META_EMBED_MODEL)
+    settings = json.dumps([*embedder.settings, stored_model])
+    key = db.META_QUERY_PARITY_PREFIX + hashlib.sha256(settings.encode()).hexdigest()[:16]
+    cached = db.get_meta(conn, key)
+    if cached is None:
+        measured = _measure_parity(conn, embedder)
+        if measured is None:
+            raise QueryParityError(
+                "the dense index holds no vectors to check the local query embedder against; "
+                "run `grepogram embed` first"
+            )
+        try:
+            db.set_meta(conn, key, repr(measured))
+        except sqlite3.OperationalError:
+            log.warning("the parity result was not saved (the index is busy)")
+        log.info("query embedder parity: mean cosine %.4f", measured)
+    else:
+        measured = float(cached)
+    if not measured >= QUERY_PARITY_MIN:
+        raise QueryParityError(
+            f"the local query embedder does not match the stored vectors (mean cosine "
+            f"{measured:.4f}, at least {QUERY_PARITY_MIN} is needed); run `grepogram embed` to "
+            "embed with the bulk model, and check [models] local_backend and onnx_file or set "
+            'query_provider = "same" and sync_embedder = "bulk"'
+        )
+
+
+def _measure_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float | None:
+    """The mean cosine over the sample, ``None`` when there is no stored vector to sample."""
+    if not db.has_vectors(conn):
+        return None
+    ids = db.parity_unit_ids(conn, embedder.name, embedder.sample_chars)
+    picked = _spread(conn, ids)
+    if not picked:
+        ids = db.shortest_embedded_unit_ids(conn, embedder.name, 4 * PARITY_SAMPLE)
+        picked = _spread(conn, ids)
+    if not picked:
+        return None
+    units = db.get_units_by_ids(conn, list(picked))
+    fresh = embedder.embed([unit.text for unit in units])
+    return sum(
+        _cosine(picked[unit.id], vector)
+        for unit, vector in zip(units, fresh, strict=True)
+        if unit.id is not None
+    ) / len(units)
+
+
+def _spread(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[int, list[float]]:
+    """Up to :data:`PARITY_SAMPLE` stored vectors of ``ids``, spread from first to last."""
+    picked: dict[int, list[float]] = {}
+    wanted = min(PARITY_SAMPLE, len(ids))
+    for position in range(wanted):
+        start = position * (len(ids) - 1) // max(wanted - 1, 1)
+        for unit_id in ids[start:]:
+            if unit_id in picked:
+                continue
+            vector = db.unit_vector(conn, unit_id)
+            if vector is not None:
+                picked[unit_id] = vector
+                break
+    return picked
+
+
+def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
+    norms = math.hypot(*left) * math.hypot(*right)
+    return sum(a * b for a, b in zip(left, right, strict=True)) / norms if norms else 0.0
+
+
 def ensure_embedding_space(
     conn: sqlite3.Connection, embedder: Embedder, reembed: bool = False
 ) -> None:
@@ -262,8 +356,10 @@ def ensure_embedding_space(
     embedded with another model or width raises :class:`EmbeddingSpaceMismatch`
     — vectors from two spaces cannot be compared — unless ``reembed`` is set, which drops the
     vectors, flags every unit dirty and records the new space; ``reembed`` does the same for a
-    matching space, which is how a deliberate full re-embed begins.
+    matching space, which is how a deliberate full re-embed begins and which forgets every
+    parity result. A query embedder writes nothing before :func:`check_query_parity` passes.
     """
+    check_query_parity(conn, embedder)
     try:
         check_embedding_space(conn, embedder)
     except EmbeddingSpaceMismatch:
@@ -273,6 +369,7 @@ def ensure_embedding_space(
         if reembed:
             db.ensure_vec_table(conn, embedder.dim, drop=True)
             db.reset_embedded(conn)
+            db.drop_query_parity(conn)
             log.info("dense index reset for %s (%d-d)", embedder.name, embedder.dim)
         else:
             db.ensure_vec_table(conn, embedder.dim)
@@ -298,6 +395,8 @@ def embed_dirty_units(
     """
     if batch <= 0:
         raise ValueError(f"batch must be positive, got {batch}")
+    if isinstance(embedder, QueryEmbedder) and not db.count_dirty_units(conn):
+        return 0
     ensure_embedding_space(conn, embedder)
     done = 0
     after_id = 0

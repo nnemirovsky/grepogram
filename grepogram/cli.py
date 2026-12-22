@@ -480,9 +480,10 @@ async def _connected(accounts: tg.Accounts) -> AsyncIterator[dict[str, TelegramC
 
 
 def _optional_embedder(cfg: Config) -> Embedder | None:
-    """The configured embedder, or ``None`` with a warning when the model cannot load."""
+    """The embedder for what a sync or an import adds, or ``None`` with a warning when the
+    model cannot load."""
     try:
-        return embed.load_embedder(cfg)
+        return embed.load_sync_embedder(cfg)
     except ModelUnavailable as exc:
         typer.echo(f"warning: dense index not updated: {exc}", err=True)
         return None
@@ -1758,18 +1759,25 @@ def _kinds_to_confirm(cfg: Config, named: Sequence[RemoteKind]) -> list[RemoteKi
     return waiting
 
 
-def _embed_sends() -> list[str]:
+def _embed_sends(cfg: Config) -> list[str]:
     """What a confirmed remote embedder is sent."""
-    return [
+    when = (
+        "on `grepogram embed`; what a sync adds is embedded on this machine and not sent then"
+        if cfg.models.sync_embedder == "query"
+        else "at each sync and on `grepogram embed`"
+    )
+    sends = [
         "the text of every indexed message, private chats and other people's messages "
-        "included (at each sync and on `grepogram embed`)",
-        "every search query",
+        f"included ({when})"
     ]
+    if cfg.models.query_provider != "local":
+        sends.append("every search query")
+    return sends
 
 
-def _sent_to(kind: RemoteKind) -> list[str]:
+def _sent_to(cfg: Config, kind: RemoteKind) -> list[str]:
     if kind == "embed":
-        return _embed_sends()
+        return _embed_sends(cfg)
     if kind == "rerank":
         return [
             "every search query",
@@ -1799,7 +1807,7 @@ def _remote_summary(cfg: Config, kinds: Sequence[RemoteKind]) -> str:
             f"    endpoint: {_shown(current.endpoint)}",
             f"    model: {_shown(current.model)}",
             "    sends:",
-            *(f"      - {sent}" for sent in _sent_to(kind)),
+            *(f"      - {sent}" for sent in _sent_to(cfg, kind)),
         ]
     lines.append(
         "chats that a research run adds are indexed like any other, so theirs are sent too"
@@ -1926,12 +1934,7 @@ def models_remote(
         elif rebuilt != summary:
             fail("the model settings changed while you were asked; nothing was changed")
         for kind in now:
-            settings = remote.settings(current, kind)
-            current = _with_consent(
-                current,
-                kind,
-                remote.fingerprint(kind, settings.provider, settings.endpoint, settings.model),
-            )
+            current = _with_consent(current, kind, remote.consent_value(current, kind))
         return current
 
     try:

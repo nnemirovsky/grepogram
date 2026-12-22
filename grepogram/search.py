@@ -103,7 +103,7 @@ _OPS: tuple[FtsOp, ...] = ("AND", "OR")
 
 EmbedderLoader = Callable[[Config], Embedder]
 RerankerLoader = Callable[[Config], Reranker]
-"""How :func:`search` obtains a model it was not handed: :func:`grepogram.embed.load_embedder`
+"""How :func:`search` obtains a model it was not handed: :func:`grepogram.embed.load_query_embedder`
 and :func:`grepogram.rerank.load_reranker` by default; the MCP server passes loaders that keep
 the loaded model and remember a failure, so a model that cannot load is tried once."""
 
@@ -243,10 +243,11 @@ def dense_units(
     cosine similarity; a unit with no similarity at all (cosine ≤ 0) is not a match.
 
     Without an ``embedder`` one is loaded through ``load_embedder`` (default
-    :func:`grepogram.embed.load_embedder`), which is not called while ``unit_vec`` is missing or
+    :func:`grepogram.embed.load_query_embedder`), which is not called while ``unit_vec`` is
+    missing or
     empty — nothing to search, no point loading a model. Raises :class:`DenseUnavailable` in
     that case, when the model cannot load, and when the stored vectors come from another model
-    or width than the embedder.
+    or width than the embedder, or a local query embedder fails the parity check.
     """
     if not db.has_vectors(conn):
         raise DenseUnavailable(NO_VECTORS)
@@ -254,11 +255,12 @@ def dense_units(
         return []
     if embedder is None:
         try:
-            embedder = (embed.load_embedder if load_embedder is None else load_embedder)(cfg)
+            embedder = (embed.load_query_embedder if load_embedder is None else load_embedder)(cfg)
         except ModelUnavailable as exc:
             raise DenseUnavailable(str(exc)) from exc
     try:
         index.check_embedding_space(conn, embedder)
+        index.check_query_parity(conn, embedder)
         found = index.knn(
             conn, embedder.embed_query(query), filters, limit, cfg.search.vec_fanout_max
         )

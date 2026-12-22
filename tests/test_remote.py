@@ -398,3 +398,32 @@ def test_a_local_model_is_never_a_confirmed_remote_one(kind: remote.RemoteKind) 
         media=MediaCfg(ocr_consent=consent),
     )
     assert not remote.confirmed(cfg, kind)
+
+
+@pytest.mark.parametrize(
+    "confirmed_as, now, holds",
+    [
+        (("same", "bulk"), ("local", "bulk"), True),
+        (("same", "bulk"), ("local", "query"), True),
+        (("local", "bulk"), ("local", "query"), True),
+        (("local", "bulk"), ("same", "bulk"), False),
+        (("local", "query"), ("local", "bulk"), False),
+        (("local", "query"), ("same", "bulk"), False),
+    ],
+)
+def test_an_embed_confirmation_holds_for_less_and_never_for_more(
+    confirmed_as: tuple[str, str], now: tuple[str, str], holds: bool
+) -> None:
+    def cfg(query: str, sync_embedder: str, consent: str = "") -> Config:
+        return Config(
+            models=ModelsCfg(
+                embed_provider="openai",
+                embed_endpoint="https://api.example.com/v1",
+                query_provider=query,  # type: ignore[arg-type]
+                sync_embedder=sync_embedder,  # type: ignore[arg-type]
+                embed_consent=consent,
+            )
+        )
+
+    consent = remote.consent_value(cfg(*confirmed_as), "embed")
+    assert remote.confirmed(cfg(*now, consent), "embed") is holds

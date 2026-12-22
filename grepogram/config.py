@@ -61,6 +61,10 @@ embed_auth = "bearer"                  # bearer | api-key
 embed_dim = 0                          # vector width; required for a remote embedder
 embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
 embed_consent = ""                     # written by `grepogram models remote`, never by hand
+query_provider = "same"                # same (the bulk embedder) | local (same model, here)
+local_backend = "torch"                # torch | onnx (CPU; needs the `onnx` extra)
+onnx_file = ""                         # ONNX file in the `embed` repo, or an absolute path
+sync_embedder = "bulk"                 # bulk | query (needs query_provider = "local")
 rerank_provider = "local"              # local | cohere | tei | jev
 rerank_endpoint = ""
 rerank_api_key_env = ""
@@ -223,6 +227,11 @@ def from_dict(raw: dict[str, Any]) -> Config:
     models = _section(ModelsCfg, raw, "models")
     media = _section(MediaCfg, raw, "media")
     _check_remote(models, media)
+    if models.sync_embedder == "query" and models.query_provider != "local":
+        raise ConfigError(
+            'invalid value for models.sync_embedder: "query" needs query_provider = "local"',
+            "set both, or leave sync_embedder at its default",
+        )
     return Config(
         telegram=_section(TelegramCfg, raw, "telegram"),
         models=models,

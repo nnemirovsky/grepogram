@@ -29,6 +29,7 @@ would otherwise leave behind for the next ``transaction()`` to join.
 import json
 import re
 import sqlite3
+import struct
 import sys
 import threading
 from collections import deque
@@ -61,6 +62,7 @@ are part of every window lookup."""
 META_SCHEMA_VERSION = "schema_version"
 META_EMBED_MODEL = "embed_model"
 META_LAST_SYNC_RUN = "last_sync_run"
+META_QUERY_PARITY_PREFIX = "query_parity:"
 META_UNIT_RECIPE = "unit_recipe"
 """Recipe version the stored units were cut with (:data:`grepogram.units.RECIPE_VERSION`)."""
 META_RECUT_PREFIX = "unit_recut:"
@@ -2520,6 +2522,44 @@ def set_embedded(conn: sqlite3.Connection, ids: Iterable[int], model: str) -> No
                 f"UPDATE units SET dirty = 0, embedded_model = ? WHERE id IN ({_marks(chunk)})",
                 [model, *chunk],
             )
+
+
+def parity_unit_ids(conn: sqlite3.Connection, model: str, max_chars: int) -> list[int]:
+    """The embedded units of ``model`` no longer than ``max_chars``, oldest first."""
+    rows = conn.execute(
+        "SELECT id FROM units WHERE dirty = 0 AND embedded_model = ? AND length(text) <= ? "
+        "ORDER BY date_start, id",
+        (model, max_chars),
+    )
+    return [int(row[0]) for row in rows]
+
+
+def shortest_embedded_unit_ids(conn: sqlite3.Connection, model: str, limit: int) -> list[int]:
+    """Up to ``limit`` of the shortest embedded units of ``model``."""
+    rows = conn.execute(
+        "SELECT id FROM units WHERE dirty = 0 AND embedded_model = ? "
+        "ORDER BY length(text), id LIMIT ?",
+        (model, limit),
+    )
+    return [int(row[0]) for row in rows]
+
+
+def unit_vector(conn: sqlite3.Connection, unit_id: int) -> list[float] | None:
+    """The stored vector of one unit, ``None`` when it has none (a zero vector is not stored)."""
+    row = conn.execute(f"SELECT embedding FROM {VEC_TABLE} WHERE rowid = ?", (unit_id,)).fetchone()
+    if row is None:
+        return None
+    blob = bytes(row[0])
+    return list(struct.unpack(f"{len(blob) // 4}f", blob))
+
+
+def drop_query_parity(conn: sqlite3.Connection) -> None:
+    """Forget every cached parity result."""
+    with transaction(conn):
+        conn.execute(
+            "DELETE FROM meta WHERE substr(key, 1, ?) = ?",
+            (len(META_QUERY_PARITY_PREFIX), META_QUERY_PARITY_PREFIX),
+        )
 
 
 def reset_embedded(conn: sqlite3.Connection) -> None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import itertools
 import json
 import logging
 import os
@@ -292,9 +293,12 @@ def settings(cfg: Config, kind: RemoteKind) -> RemoteSettings:
     return RemoteSettings(media.ocr_provider, media.ocr_endpoint, OCR_MODEL, media.ocr_consent)
 
 
-def fingerprint(kind: RemoteKind, provider: str, endpoint: str, model: str) -> str:
-    """What a confirmation is bound to: the kind, the provider, the endpoint URL and the model."""
-    text = json.dumps([kind, provider, _normalized_url(endpoint), model])
+def fingerprint(
+    kind: RemoteKind, provider: str, endpoint: str, model: str, withheld: tuple[str, ...] = ()
+) -> str:
+    """What a confirmation is bound to: the kind, the provider, the endpoint URL and the model,
+    and for an embedder what the config keeps from it (:func:`withheld_from`)."""
+    text = json.dumps([kind, provider, _normalized_url(endpoint), model, *withheld])
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:FINGERPRINT_CHARS]
 
 
@@ -303,7 +307,34 @@ def confirmed(cfg: Config, kind: RemoteKind) -> bool:
     current = settings(cfg, kind)
     if current.provider == "local":
         return False
-    return current.consent == fingerprint(kind, current.provider, current.endpoint, current.model)
+    # a confirmation of more holds for less, never the other way round
+    withheld = withheld_from(cfg, kind)
+    return any(
+        current.consent
+        == fingerprint(kind, current.provider, current.endpoint, current.model, confirmed_without)
+        for size in range(len(withheld) + 1)
+        for confirmed_without in itertools.combinations(withheld, size)
+    )
+
+
+def withheld_from(cfg: Config, kind: RemoteKind) -> tuple[str, ...]:
+    """What of the full send a ``kind`` model does not get as configured: search queries with a
+    local query embedder, and each sync's units when the query embedder embeds them."""
+    if kind != "embed":
+        return ()
+    models = cfg.models
+    return (
+        *(("queries",) if models.query_provider == "local" else ()),
+        *(("sync",) if models.sync_embedder == "query" else ()),
+    )
+
+
+def consent_value(cfg: Config, kind: RemoteKind) -> str:
+    """The fingerprint a confirmation of ``kind`` as configured records."""
+    current = settings(cfg, kind)
+    return fingerprint(
+        kind, current.provider, current.endpoint, current.model, withheld_from(cfg, kind)
+    )
 
 
 def _normalized_url(url: str) -> str:

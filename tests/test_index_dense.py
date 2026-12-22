@@ -843,3 +843,145 @@ def test_knn_date_bounds_are_inclusive_on_the_stored_data(
     )
     assert oldest in _ids(index.knn(conn, query, Filters(until=edge), len(all_units), FANOUT))
     assert index.knn(conn, query, Filters(until=edge - 1), len(all_units), FANOUT) == []
+
+
+# --- query parity -----------------------------------------------------------------------------
+
+
+def _query_embedder(
+    inner: FakeEmbedder | None = None, settings: tuple[object, ...] = ("a",)
+) -> embed.QueryEmbedder:
+    return embed.QueryEmbedder(inner or CountingEmbedder(), settings, 512)
+
+
+def _other_space() -> CountingEmbedder:
+    """The same id and width, other vectors: what another quantization would look like."""
+
+    class Shifted(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [row[1:] + row[:1] for row in super().embed(texts)]
+
+    return Shifted()
+
+
+def _inner(wrapper: embed.QueryEmbedder) -> CountingEmbedder:
+    assert isinstance(wrapper.inner, CountingEmbedder)
+    return wrapper.inner
+
+
+def test_parity_passes_for_the_same_model_and_is_measured_once(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    query = _query_embedder()
+    index.check_query_parity(conn, query)
+    index.check_query_parity(conn, query)
+    (sample,) = _inner(query).batches
+    assert 1 < len(sample) <= index.PARITY_SAMPLE
+    short = [unit for unit in _units(conn).values() if len(unit.text) <= query.sample_chars]
+    units_by_date = sorted(short, key=lambda unit: (unit.date_start, unit.id))
+    assert units_by_date[0].text in sample
+    assert units_by_date[-1].text in sample
+
+
+def test_parity_is_measured_again_for_other_settings_or_another_model(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    index.check_query_parity(conn, _query_embedder())
+    changed = _query_embedder(settings=("b",))
+    index.check_query_parity(conn, changed)
+    assert len(_inner(changed).batches) == 1
+    db.set_meta(conn, db.META_EMBED_MODEL, "another")
+    renamed = _query_embedder()
+    renamed.name = "another"
+    with pytest.raises(index.QueryParityError, match="no vectors"):
+        index.check_query_parity(conn, renamed)
+
+
+def test_parity_fails_with_the_measured_value_and_logs_no_text(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    query = _query_embedder(_other_space())
+    for _ in range(2):
+        with pytest.raises(index.QueryParityError, match=r"mean cosine -?0\.\d{4}"):
+            index.check_query_parity(conn, query)
+    assert len(_inner(query).batches) == 1
+    assert not any(unit.text in caplog.text for unit in _units(conn).values())
+
+
+def test_reembed_forgets_the_parity_results(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    index.check_query_parity(conn, _query_embedder())
+    index.ensure_embedding_space(conn, CountingEmbedder(), reembed=True)
+    keys = conn.execute("SELECT key FROM meta WHERE key LIKE 'query_parity:%'").fetchall()
+    assert keys == []
+
+
+@pytest.mark.parametrize("failing", [True, False])
+def test_a_query_embedder_writes_only_after_a_passed_check(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, failing: bool
+) -> None:
+    conn.execute("UPDATE units SET dirty = 1 WHERE id = (SELECT max(id) FROM units)")
+    query = _query_embedder(_other_space() if failing else None)
+    if failing:
+        with pytest.raises(index.QueryParityError, match="grepogram embed"):
+            index.embed_dirty_units(conn, query)
+        assert db.count_dirty_units(conn) == 1
+    else:
+        assert index.embed_dirty_units(conn, query) == 1
+        assert db.count_dirty_units(conn) == 0
+
+
+def test_a_query_embedder_never_starts_an_index(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    dirty = db.count_dirty_units(conn)
+    query = _query_embedder()
+    with pytest.raises(index.QueryParityError, match="no vectors"):
+        index.embed_dirty_units(conn, query)
+    assert db.count_dirty_units(conn) == dirty
+    assert db.vec_dim(conn) is None
+    assert _inner(query).batches == []
+
+
+def _write_query_config(paths: Paths) -> None:
+    paths.config_file.write_text(
+        CONFIG + '\n[models]\nquery_provider = "local"\nlocal_backend = "onnx"\n'
+        'sync_embedder = "query"\n'
+    )
+
+
+def test_cli_sync_uses_the_query_embedder_and_reembed_the_bulk_one(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = Paths.from_env()
+    paths.ensure_dirs()
+    _write_query_config(paths)
+    paths.session_file.touch()
+    client = _client([tl.message(CHAT, 1, "hello world", sender=1)])
+    monkeypatch.setattr(tg, "make_client", lambda *_: client)
+
+    first = runner.invoke(cli.app, ["sync"])
+    assert first.exit_code == 0, first.output
+    assert "warning: dense index not updated" in first.stderr
+    assert "grepogram embed" in first.stderr
+    assert _inspect(paths) == (None, 1, 0, 1)
+
+    loaded: list[str] = []
+    bulk = embed.load_embedder
+
+    def spy(cfg: Config) -> embed.Embedder:
+        loaded.append("bulk")
+        return bulk(cfg)
+
+    monkeypatch.setattr(embed, "load_embedder", spy)
+    assert runner.invoke(cli.app, ["embed", "--reembed"]).exit_code == 0
+    assert loaded == ["bulk"]
+
+    client.messages[CHAT].append(tl.message(CHAT, 2, "another day", sender=1, date=tl.at(90)))
+    second = runner.invoke(cli.app, ["sync"])
+    assert second.exit_code == 0, second.output
+    assert "warning" not in second.stderr
+    assert loaded == ["bulk"]
+    assert _inspect(paths)[1] == 0

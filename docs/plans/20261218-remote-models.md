@@ -131,7 +131,10 @@ shares no code with this one and ships separately. Cloud-native hosting is out o
   revision, a provider that does not normalise) the **parity check** catches: on first use the
   query embedder re-embeds a few stored units and compares them with their stored vectors;
   below `QUERY_PARITY_MIN` dense search turns off with the measured value in the warning, the
-  same way a space mismatch does today. The result is kept in `meta` per settings fingerprint,
+  same way a space mismatch does today. With `sync_embedder = "query"` the same check gates the
+  writes: until it passes, a sync leaves its units unembedded for `grepogram embed`, since
+  query-side vectors in an unverified space would poison the index and later pass their own
+  check. The result is kept in `meta` per settings fingerprint,
   so a one-shot CLI search does not pay for it every time.
 - **Consent is a fingerprint in `config.toml`**: `sha256(kind | provider | normalized endpoint
   URL | model)` truncated, written by `grepogram models remote` under `ConfigLock` and
@@ -180,8 +183,8 @@ Validation, in `config.from_dict`:
   `*.ts.net` name, `100.64.0.0/10` (Tailscale), or an RFC 1918 address. Every other host needs
   `https://` and an `api_key_env`;
 - `embed_dim > 0` for a remote embedder;
-- `local_backend = "onnx"` needs the `onnx` extra; `sync_embedder = "query"` needs
-  `query_provider = "local"`.
+- `sync_embedder = "query"` needs `query_provider = "local"`. A missing `onnx` extra is
+  not a config error: the model is `ModelUnavailable` naming it.
 
 ### Wire formats
 
@@ -353,31 +356,40 @@ Validation, in `config.from_dict`:
 - Modify: `tests/test_config.py`, `tests/test_embed.py`, `tests/test_index_dense.py`,
   `tests/test_search_hybrid.py`, `tests/test_mcp.py`, `tests/test_cli.py`
 
-- [ ] config keys `query_provider`, `local_backend`, `onnx_file`, `sync_embedder` with the
-  validation above; an `onnx` extra (`sentence-transformers[onnx]`). torch stays installed,
-  because sentence-transformers depends on it: the gain is CPU speed, not a lighter install
-- [ ] check which ONNX files `BAAI/bge-m3` ships. If there is no int8 file, document a one-time
-  quantization (`export_dynamic_quantized_onnx_model`) into the cached model directory, so the
-  model id, and with it the vector-space name, stays `BAAI/bge-m3`. Update this plan with the
-  outcome
-- [ ] `BgeM3Embedder` takes the backend (`backend="onnx"`, `model_kwargs={"file_name":
-  onnx_file}`); `embed.load_query_embedder(cfg)` returns the bulk embedder for `same` and the
-  local model otherwise; `load_sync_embedder(cfg)` follows `sync_embedder`
-- [ ] call sites: search (`dense_units`, `AppState.load_embedder` → a query-embedder cache)
-  uses the query embedder; `cli.embed_cmd` always the bulk one; `_optional_embedder` and
+- [x] config keys `query_provider`, `local_backend`, `onnx_file`, `sync_embedder`;
+  `sync_embedder = "query"` needs `query_provider = "local"`. An `onnx` extra of `onnxruntime`,
+  `onnx` and `transformers`. A missing extra is `ModelUnavailable` naming it, not a config error
+- [x] `BAAI/bge-m3` ships only the fp32 `onnx/model.onnx`, no int8 file. README documents a
+  one-time `onnxruntime.quantization.quantize_dynamic` into a directory of the user's own;
+  `onnx_file` takes that absolute path (its tokenizer beside it), so the model id and the
+  vector-space name stay `BAAI/bge-m3`. The recipe was checked on a tiny random model only
+- [x] `embed.OnnxEmbedder` runs the file on ONNX Runtime directly, not through
+  sentence-transformers' `onnx` backend: `optimum-onnx` pins `transformers<4.58`, which would
+  downgrade the whole lock. It never exports a missing file, and loads cache-first.
+  `embed.load_query_embedder(cfg)` returns the bulk embedder for `same` (and for the same local
+  torch model), else a `QueryEmbedder`; `load_sync_embedder(cfg)` follows `sync_embedder`
+- [x] call sites: search (`dense_units`, `AppState.load_query_embedder` with its own cache) uses
+  the query embedder; `cli.embed_cmd` always the bulk one; `_optional_embedder` and
   `AppState.embedder` (sync, auto-sync, research run, import) the sync embedder
-- [ ] `index.check_query_parity(conn, embedder)`: about 8 stored units, short enough that no
-  side truncates them, re-embedded with the query embedder's document path (verify that the
-  stored unit text is exactly what was embedded, else use the same rendering); mean cosine
-  below `QUERY_PARITY_MIN` (start at 0.98, tuned by the eval) raises `EmbeddingSpaceMismatch`
-  naming the measured value; the result is kept in `meta` under `query_parity:<fingerprint>`
-  (query settings + `meta.embed_model`) and dropped by `--reembed`; skipped for `same`
-- [ ] write tests: config validation; loader dispatch per setting; each call site gets the
+- [x] `index.check_query_parity(conn, embedder)`: about 8 stored units, spread from oldest to
+  newest and short enough that no side truncates them, re-embedded through the document path;
+  mean cosine below `QUERY_PARITY_MIN` (0.98, tuned by the eval) raises a subclass of
+  `EmbeddingSpaceMismatch` naming the measured value. The value is kept in `meta` under
+  `query_parity:<hash>` of the query settings, the bulk settings and `meta.embed_model`, and
+  dropped by `--reembed`. A no-op for the bulk embedder
+- [x] the check gates writes too: a pass that uses the query embedder runs only after it passed
+  for the current settings. When it failed, or the index holds no vectors to compare with, the
+  pass embeds nothing, leaves the units for later and warns to run `grepogram embed`; it never
+  falls back to the bulk embedder, which the consent summary says does not get a sync's units
+- [x] consent: the summary omits queries with a local query embedder and says a sync's units are
+  not sent with `sync_embedder = "query"`; the fingerprint covers both, and a confirmation holds
+  for a config that sends less, never more
+- [x] write tests: config validation; loader dispatch per setting; each call site gets the
   embedder it should; `--reembed` uses the bulk embedder while sync uses the query one
-- [ ] write tests (fakes in both roles): parity passes for the same fake, fails for a fake with
-  another lexicon → dense off with a warning and lexical hits; the cached result is reused by a
-  second search and recomputed after the settings or `embed_model` change
-- [ ] run tests - must pass before next task
+- [x] write tests (fakes in both roles): parity passes for the same fake, fails for one in
+  another space → dense off with a warning and lexical hits; the cached result is reused and
+  recomputed after the settings or `embed_model` change
+- [x] run tests - must pass before next task
 
 ### Task 6: Degrade on remote failures at use time
 

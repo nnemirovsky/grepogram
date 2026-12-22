@@ -411,6 +411,7 @@ class AppState:
         self.client_factory = client_factory
         self.sync_lock = asyncio.Lock()
         self._embedder = _ModelCache[Embedder]("embedding model")
+        self._query_embedder = _ModelCache[Embedder]("query embedding model")
         self._reranker = _ModelCache[Reranker]("reranker model")
         self._models_lock = threading.Lock()
         self._config_lock = threading.Lock()
@@ -523,14 +524,24 @@ class AppState:
             yield live
 
     def load_embedder(self, cfg: Config) -> Embedder:
-        """The embedding model for ``cfg`` (a :data:`grepogram.search.EmbedderLoader`), loaded
-        once and kept until a setting the loader reads changes.
+        """The bulk embedding model for ``cfg``, loaded once and kept until a setting the
+        loader reads changes.
 
         A load that failed is not retried until then: the same
         :class:`~grepogram.embed.ModelUnavailable` is raised again from ``embed_error``.
         """
         with self._models_lock:
             return self._embedder.get(embed.embedder_key(cfg), lambda: embed.load_embedder(cfg))
+
+    def load_query_embedder(self, cfg: Config) -> Embedder:
+        """What embeds a query (a :data:`grepogram.search.EmbedderLoader`): :meth:`load_embedder`
+        itself when it is the bulk embedder, else a second model kept the same way."""
+        if embed.query_is_bulk(cfg.models):
+            return self.load_embedder(cfg)
+        with self._models_lock:
+            return self._query_embedder.get(
+                embed.query_embedder_key(cfg), lambda: embed.load_query_embedder(cfg)
+            )
 
     def load_reranker(self, cfg: Config) -> Reranker:
         """The cross-encoder for ``cfg``, kept, and its failure too, like the embedder."""
@@ -541,7 +552,9 @@ class AppState:
 
     @property
     def embed_error(self) -> str | None:
-        """Why the embedding model last asked for would not load."""
+        """Why the embedding model a sync uses would not load."""
+        if self._sync_uses_query(self.cfg):
+            return self._query_embedder.error
         return self._embedder.error
 
     @property
@@ -552,9 +565,16 @@ class AppState:
     def embedder(self) -> Embedder | None:
         """The embedding model for a sync, ``None`` (see ``embed_error``) when it cannot load."""
         try:
-            return self.load_embedder(self.config())
+            cfg = self.config()
+            if self._sync_uses_query(cfg):
+                return self.load_query_embedder(cfg)
+            return self.load_embedder(cfg)
         except ModelUnavailable:
             return None
+
+    @staticmethod
+    def _sync_uses_query(cfg: Config) -> bool:
+        return cfg.models.sync_embedder == "query" and not embed.query_is_bulk(cfg.models)
 
 
 _bound: AppState | None = None
@@ -832,7 +852,7 @@ def _retrieve(
         full=full,
         rerank=rerank,
         accounts=accounts,
-        load_embedder=state.load_embedder,
+        load_embedder=state.load_query_embedder,
         load_reranker=state.load_reranker,
     )
 

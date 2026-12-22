@@ -3063,3 +3063,25 @@ def test_models_status_never_prints_the_endpoint_of_a_local_model(tmp_home: Path
         result = runner.invoke(cli.app, args)
         assert result.exit_code == 0, result.output
         assert "hunter2" not in result.output
+
+
+@pytest.mark.parametrize(
+    "extra, queries, sync_line",
+    [
+        ("", True, "at each sync"),
+        ('query_provider = "local"\n', False, "at each sync"),
+        ('query_provider = "local"\nsync_embedder = "query"\n', False, "not sent then"),
+    ],
+)
+def test_models_remote_names_what_the_embedder_is_sent(
+    tmp_home: Path, extra: str, queries: bool, sync_line: str
+) -> None:
+    paths = _remote_home(tmp_home)
+    text = paths.config_file.read_text().replace("[models]\n", f"[models]\n{extra}")
+    paths.config_file.write_text(text)
+
+    result = runner.invoke(cli.app, ["models", "remote", "--embed"])
+
+    assert result.exit_code == cli.CONFIRM_EXIT, result.output
+    assert ("every search query" in result.stdout) is queries
+    assert sync_line in result.stdout

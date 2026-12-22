@@ -6,6 +6,7 @@ import threading
 import types
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -29,7 +30,7 @@ from grepogram.embed import (
     not_cached,
     resolve_device,
 )
-from grepogram.models import Config, ModelsCfg
+from grepogram.models import Config, ModelsCfg, SyncEmbedder
 from grepogram.remote import RemoteError
 
 RU_BANK = "Открыл счёт в банке Galicia без DNI, только с паспортом"
@@ -796,3 +797,158 @@ def test_load_embedder_without_a_width() -> None:
 def test_embedder_key_changes_with_every_setting_the_loader_reads(field: str, value: Any) -> None:
     changed = replace(CONFIRMED, models=replace(CONFIRMED.models, **{field: value}))
     assert embedder_key(changed) != embedder_key(CONFIRMED)
+
+
+# --- query and sync embedders -----------------------------------------------------------------
+
+LOCAL_ONNX = Config(models=ModelsCfg(query_provider="local", local_backend="onnx"))
+
+
+def test_the_query_embedder_is_the_bulk_one_for_same_and_for_the_same_torch_model() -> None:
+    for models in (ModelsCfg(), ModelsCfg(query_provider="local")):
+        assert embed.query_is_bulk(models)
+        assert isinstance(embed.load_query_embedder(Config(models=models)), FakeEmbedder)
+
+
+def test_a_different_local_copy_is_a_query_embedder() -> None:
+    loaded = embed.load_query_embedder(LOCAL_ONNX)
+    assert isinstance(loaded, embed.QueryEmbedder)
+    assert loaded.sample_chars == LOCAL_ONNX.models.max_seq_length
+
+
+@pytest.mark.parametrize("sync_embedder, wrapped", [("bulk", False), ("query", True)])
+def test_the_sync_embedder_follows_the_setting(sync_embedder: SyncEmbedder, wrapped: bool) -> None:
+    models = replace(LOCAL_ONNX.models, sync_embedder=sync_embedder)
+    loaded = embed.load_sync_embedder(Config(models=models))
+    assert isinstance(loaded, embed.QueryEmbedder) is wrapped
+
+
+def test_a_local_query_embedder_never_reaches_the_remote_one(
+    monkeypatch: pytest.MonkeyPatch, stubs: Install
+) -> None:
+    stubs()
+    monkeypatch.setattr(embed, "OpenAIEmbedder", None)
+    models = replace(CONFIRMED.models, query_provider="local")
+    loaded = embed.load_query_embedder(Config(models=models))
+    assert isinstance(loaded, embed.QueryEmbedder)
+    assert isinstance(loaded.inner, BgeM3Embedder)
+
+
+def test_the_query_settings_follow_both_sides_and_the_onnx_file(tmp_path: Path) -> None:
+    file = tmp_path / "model.onnx"
+    file.write_bytes(b"one")
+    models = replace(LOCAL_ONNX.models, onnx_file=str(file))
+    first = embed.parity_settings(Config(models=models))
+    for changes in ({"embed_provider": "openai"}, {"max_seq_length": 64}, {"onnx_file": ""}):
+        assert embed.parity_settings(Config(models=replace(models, **changes))) != first
+    file.write_bytes(b"another")
+    assert embed.parity_settings(Config(models=models)) != first
+
+
+class _Node:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _Tensor:
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = rows
+        self.ndim = 3
+
+    def __getitem__(self, key: object) -> "_Tensor":
+        first = _Tensor([row[0] for row in self.rows])
+        first.ndim = 2
+        return first
+
+    def tolist(self) -> list[Any]:
+        return self.rows
+
+
+def _onnx_modules(monkeypatch: pytest.MonkeyPatch, calls: list[Any]) -> None:
+    class Session:
+        def __init__(self, path: str, providers: list[str]) -> None:
+            calls.append(("session", path, providers))
+
+        def get_inputs(self) -> list[_Node]:
+            return [_Node("input_ids")]
+
+        def get_outputs(self) -> list[_Node]:
+            return [_Node("token_embeddings")]
+
+        def run(self, names: list[str], feed: dict[str, Any]) -> list[_Tensor]:
+            calls.append(("run", names, sorted(feed)))
+            return [_Tensor([[[3.0, 4.0], [9.0, 9.0]] for _ in feed["input_ids"]])]
+
+    class Tokenizer:
+        @staticmethod
+        def from_pretrained(path: str, local_files_only: bool) -> Callable[..., dict[str, Any]]:
+            calls.append(("tokenizer", path, local_files_only))
+            return lambda texts, **kwargs: {"input_ids": texts, "token_type_ids": texts}
+
+    runtime = types.ModuleType("onnxruntime")
+    runtime.InferenceSession = Session  # type: ignore[attr-defined]
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Tokenizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+
+def test_onnx_runs_an_absolute_file_with_cls_pooling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[Any] = []
+    _onnx_modules(monkeypatch, calls)
+    file = tmp_path / "model_qint8.onnx"
+    file.touch()
+    loaded = embed.OnnxEmbedder("BAAI/bge-m3", str(file))
+    assert (loaded.name, loaded.dim) == ("BAAI/bge-m3", 2)
+    assert loaded.embed(["a", "b"]) == [[0.6, 0.8], [0.6, 0.8]]
+    assert calls[0] == ("tokenizer", str(tmp_path), True)
+    assert calls[1] == ("session", str(file), [embed.ONNX_PROVIDER])
+    assert calls[-1] == ("run", ["token_embeddings"], ["input_ids"])
+
+
+def test_onnx_without_the_extra_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    with pytest.raises(ModelUnavailable, match="install the onnx extra"):
+        embed.OnnxEmbedder("BAAI/bge-m3", "")
+
+
+def test_onnx_never_exports_a_missing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[Any] = []
+    _onnx_modules(monkeypatch, calls)
+    with pytest.raises(ModelUnavailable, match="is not a file"):
+        embed.OnnxEmbedder("BAAI/bge-m3", str(tmp_path / "absent.onnx"))
+    with pytest.raises(ModelUnavailable, match="has no file"):
+        embed.OnnxEmbedder(str(tmp_path), "onnx/absent.onnx")
+    assert calls == []
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_onnx_reads_the_cache_first_and_downloads_only_what_it_needs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline: bool
+) -> None:
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    if offline:
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    asked: list[tuple[bool, list[str]]] = []
+
+    def snapshot_download(model_id: str, local_files_only: bool, allow_patterns: list[str]) -> str:
+        asked.append((local_files_only, allow_patterns))
+        if not local_files_only:
+            (tmp_path / "onnx").mkdir()
+            (tmp_path / "onnx" / "model.onnx").touch()
+        return str(tmp_path)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    _onnx_modules(monkeypatch, [])
+    if offline:
+        with pytest.raises(ModelUnavailable, match="has no file"):
+            embed.OnnxEmbedder("org/model", "")
+        assert [local for local, _ in asked] == [True]
+    else:
+        assert embed.OnnxEmbedder("org/model", "").dim == 2
+        assert [local for local, _ in asked] == [True, False]
+        assert asked[0][1] == ["onnx/*"]

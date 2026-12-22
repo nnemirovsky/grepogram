@@ -19,6 +19,12 @@ network entirely and downloads only when the cache has nothing — see its docst
 endpoint, through :mod:`grepogram.remote`. It loads only once ``grepogram models remote`` has
 confirmed it, and loading it touches no network.
 
+The embedder above is the **bulk** one (:func:`load_embedder`). ``query_provider = "local"`` adds a
+**query** embedder, the same model on this machine (:func:`load_query_embedder`, optionally ONNX on
+the CPU), and ``sync_embedder`` says which of the two embeds what a sync adds
+(:func:`load_sync_embedder`). A query embedder that is not the bulk one is a :class:`QueryEmbedder`,
+which the dense index trusts only after :func:`grepogram.index.check_query_parity`.
+
 :class:`FakeEmbedder` is what ``GREPOGRAM_FAKE_MODELS=1`` selects for tests and CI: a hashed
 bag of stems with a tiny built-in Russian/English lexicon, so texts that share words (or a
 lexicon pair such as ``ВНЖ`` / ``residence permit``) land close and everything else does not,
@@ -26,11 +32,13 @@ deterministically and without a model download.
 """
 
 import hashlib
+import importlib
 import logging
 import math
 import threading
 import weakref
 from collections.abc import Callable, Hashable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from grepogram import remote
@@ -46,7 +54,13 @@ log = logging.getLogger(__name__)
 
 FAKE_MODELS_ENV = "GREPOGRAM_FAKE_MODELS"
 HF_OFFLINE_ENV = "HF_HUB_OFFLINE"
-NOT_CACHED_ERRORS = frozenset({"LocalEntryNotFoundError", "OfflineModeIsEnabled"})
+NOT_CACHED_ERRORS = frozenset(
+    {"LocalEntryNotFoundError", "IncompleteSnapshotError", "OfflineModeIsEnabled"}
+)
+ONNX_DEFAULT_FILE = "onnx/model.onnx"
+ONNX_PROVIDER = "CPUExecutionProvider"
+ONNX_ROOT_PATTERNS = ("*.json", "*.txt", "*.model")
+"""The configs and the tokenizer beside an ONNX file at the repository root."""
 FAKE_NAME = "fake"
 FAKE_DIM = 256
 DEFAULT_MAX_SEQ_LENGTH = ModelsCfg().max_seq_length
@@ -278,8 +292,204 @@ class OpenAIEmbedder:
         return remote.RemoteError(self._client.base_url.host, reason=reason)
 
 
+class OnnxEmbedder:
+    """The ``model_id`` model as an ONNX file, on the CPU through ONNX Runtime.
+
+    Run directly rather than through sentence-transformers' ``onnx`` backend, whose Optimum
+    dependency holds ``transformers`` below 5. The tokenizer is read from the directory of the
+    ONNX file. A ``sentence_embedding`` output is the vector; otherwise the first token of the
+    first output is, which is CLS pooling, what ``bge-m3`` uses. A model that pools another way
+    fails the parity check.
+    """
+
+    def __init__(
+        self, model_id: str, onnx_file: str, max_seq_length: int = DEFAULT_MAX_SEQ_LENGTH
+    ) -> None:
+        self.name = model_id
+        self.max_seq_length = max_seq_length
+        try:
+            runtime = importlib.import_module("onnxruntime")
+            transformers = importlib.import_module("transformers")
+        except ImportError as exc:
+            raise ModelUnavailable(
+                f"the ONNX backend is not installed ({exc}); install the onnx extra"
+            ) from exc
+
+        def load(local: bool) -> tuple[Any, Any]:
+            path = onnx_location(model_id, onnx_file, local)
+            tokenizer = transformers.AutoTokenizer.from_pretrained(
+                str(path.parent), local_files_only=True
+            )
+            session = runtime.InferenceSession(str(path), providers=[ONNX_PROVIDER])
+            return tokenizer, session
+
+        try:
+            self._tokenizer, self._session = load_cached_first(load, f"ONNX model {model_id!r}")
+            self._inputs = {node.name for node in self._session.get_inputs()}
+            outputs = [node.name for node in self._session.get_outputs()]
+            self._output = "sentence_embedding" if "sentence_embedding" in outputs else outputs[0]
+            self._lock = threading.Lock()
+            self.dim = len(self._encode(["."])[0])
+        except ModelUnavailable:
+            raise
+        except Exception as exc:
+            raise ModelUnavailable(f"cannot load ONNX model {model_id!r}: {exc}") from exc
+        log.info("ONNX model %s loaded on the CPU (dim %d)", model_id, self.dim)
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        rows: list[list[float]] = []
+        with self._lock:
+            for start in range(0, len(texts), BATCH_SIZE):
+                rows += self._encode(texts[start : start + BATCH_SIZE])
+        return rows
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed([text])[0]
+
+    def _encode(self, texts: list[str]) -> list[list[float]]:
+        encoded = self._tokenizer(
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=self.max_seq_length,
+            return_tensors="np",
+        )
+        feed = {name: value for name, value in encoded.items() if name in self._inputs}
+        output = self._session.run([self._output], feed)[0]
+        if output.ndim == 3:
+            output = output[:, 0]
+        return [normalize(row) for row in as_rows(output)]
+
+
+class QueryEmbedder:
+    """A local copy of the bulk embedder's model, answering queries (and, with
+    ``sync_embedder = "query"``, embedding what a sync adds).
+
+    Its type is what tells :mod:`grepogram.index` to run the parity check before trusting it.
+    ``settings`` is everything the outcome of that check depends on (:func:`parity_settings`), and
+    ``sample_chars`` the longest stored unit neither side truncates.
+    """
+
+    def __init__(self, inner: Embedder, settings: tuple[object, ...], sample_chars: int) -> None:
+        self.inner = inner
+        self.name = inner.name
+        self.dim = inner.dim
+        self.settings = settings
+        self.sample_chars = sample_chars
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return self.inner.embed(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.inner.embed_query(text)
+
+
+def query_is_bulk(models: ModelsCfg) -> bool:
+    """Whether the query embedder is the bulk one: asked for, or configured to be the very same
+    local torch model."""
+    return models.query_provider == "same" or (
+        models.embed_provider == "local" and models.local_backend == "torch"
+    )
+
+
+def load_query_embedder(cfg: Config) -> Embedder:
+    """What embeds a search query: the bulk embedder, or a :class:`QueryEmbedder` on this machine.
+
+    Never a remote model when ``query_provider = "local"``. Raises :class:`ModelUnavailable`.
+    """
+    models = cfg.models
+    if query_is_bulk(models):
+        return load_embedder(cfg)
+    inner: Embedder
+    if fake_models_enabled():
+        inner = FakeEmbedder()
+    elif models.local_backend == "onnx":
+        inner = OnnxEmbedder(models.embed, models.onnx_file, models.max_seq_length)
+    else:
+        inner = BgeM3Embedder(models.embed, models.device, models.max_seq_length)
+    # a token holds at least a character, so this many characters fit on either side
+    return QueryEmbedder(inner, parity_settings(cfg), models.max_seq_length)
+
+
+def load_sync_embedder(cfg: Config) -> Embedder:
+    """What embeds the units a sync or an import adds, as ``sync_embedder`` says."""
+    if cfg.models.sync_embedder == "query":
+        return load_query_embedder(cfg)
+    return load_embedder(cfg)
+
+
+def parity_settings(cfg: Config) -> tuple[object, ...]:
+    """The query-side and bulk-side settings a parity result holds for. An ONNX file named by an
+    absolute path counts with its size and time, so re-quantizing it in place checks again."""
+    models = cfg.models
+    stamp: tuple[int, int] | None = None
+    path = Path(models.onnx_file).expanduser()
+    if models.local_backend == "onnx" and path.is_absolute():
+        try:
+            stat = path.stat()
+        except OSError:
+            pass
+        else:
+            stamp = (stat.st_size, stat.st_mtime_ns)
+    return (
+        models.embed,
+        models.device,
+        models.max_seq_length,
+        models.local_backend,
+        models.onnx_file,
+        stamp,
+        models.embed_provider,
+        models.embed_endpoint,
+        models.embed_dim,
+        models.embed_send_dimensions,
+    )
+
+
+def query_embedder_key(cfg: Config) -> Hashable:
+    """:func:`embedder_key` for :func:`load_query_embedder` when it is not the bulk embedder."""
+    return parity_settings(cfg)
+
+
+def onnx_location(model_id: str, onnx_file: str, local: bool) -> Path:
+    """The ONNX file to load, its tokenizer beside it.
+
+    An absolute ``onnx_file`` is the user's own copy, a quantized one made outside the Hugging
+    Face cache that still counts as ``model_id``. A relative one, :data:`ONNX_DEFAULT_FILE` when
+    empty, is a file of the ``model_id`` repository (or directory), fetched like any model.
+    """
+    path = Path(onnx_file or ONNX_DEFAULT_FILE).expanduser()
+    if path.is_absolute():
+        if not path.is_file():
+            raise ModelUnavailable(f"models.onnx_file {onnx_file!r} is not a file")
+        return path
+    name = path.as_posix()
+    root = Path(model_id).expanduser()
+    downloadable = not root.is_dir()
+    if downloadable:
+        try:
+            hub = importlib.import_module("huggingface_hub")
+        except ImportError as exc:
+            raise ModelUnavailable(
+                f"the ONNX backend is not installed ({exc}); install the onnx extra"
+            ) from exc
+        folder = path.parent.as_posix()
+        patterns = [*ONNX_ROOT_PATTERNS, name, f"{name}_data"] if folder == "." else [f"{folder}/*"]
+        root = Path(
+            hub.snapshot_download(model_id, local_files_only=local, allow_patterns=patterns)
+        )
+    if not (root / name).is_file():
+        # a partial snapshot, say the torch weights alone, is worth one try with the network
+        error = LocalEntryNotFoundError if downloadable and local else ModelUnavailable
+        raise error(f"{model_id!r} has no file {name!r}")
+    return root / name
+
+
+class LocalEntryNotFoundError(Exception):
+    """Named like huggingface_hub's, so :func:`not_cached` retries the load with the network."""
+
+
 def load_embedder(cfg: Config) -> Embedder:
-    """The configured embedder, or the fake when ``GREPOGRAM_FAKE_MODELS`` is set.
+    """The configured bulk embedder, or the fake when ``GREPOGRAM_FAKE_MODELS`` is set.
 
     ``models.embed_provider`` picks the local model or the remote endpoint. Raises
     :class:`ModelUnavailable` when the model cannot be imported, loaded or used as configured.
@@ -306,6 +516,8 @@ def embedder_key(cfg: Config) -> Hashable:
         models.embed_dim,
         models.embed_send_dimensions,
         models.embed_consent,
+        models.query_provider,
+        models.sync_embedder,
     )
 
 

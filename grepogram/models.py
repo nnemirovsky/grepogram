@@ -109,6 +109,14 @@ class TelegramCfg:
     api_hash: str = ""
 
 
+QueryProvider = Literal["same", "local"]
+"""What embeds a search query: the bulk embedder, or the same model on this machine."""
+LocalBackend = Literal["torch", "onnx"]
+"""How the local query embedder runs: torch, or ONNX Runtime on the CPU."""
+SyncEmbedder = Literal["bulk", "query"]
+"""Which of the two embedders embeds the units a sync adds."""
+
+
 @dataclass(frozen=True, slots=True)
 class ModelsCfg:
     """Which models embed and rerank, and where each of them runs.
@@ -139,6 +147,12 @@ class ModelsCfg:
     rerank_api_key_env: str = ""
     rerank_auth: RemoteAuth = "bearer"
     rerank_consent: str = ""
+    query_provider: QueryProvider = "same"
+    local_backend: LocalBackend = "torch"
+    onnx_file: str = ""
+    """The ONNX file of the local query embedder: a file of the ``embed`` repository, or an
+    absolute path into a model directory of the user's own."""
+    sync_embedder: SyncEmbedder = "bulk"
 
 
 @dataclass(frozen=True, slots=True)
