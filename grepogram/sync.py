@@ -55,6 +55,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import anyio
 from telethon import errors, helpers, utils
 from telethon.tl import functions, types
 
@@ -1625,9 +1626,11 @@ async def joined_to_thread[T](job: Callable[[], T], abort: Callable[[], None] | 
     ``await asyncio.to_thread(...)`` submits the job before it suspends, so a cancellation —
     what an ``anyio`` ``CancelScope`` around an MCP tool call delivers — abandons the future
     while the thread carries on committing, and the :class:`SyncLock` the caller releases on its
-    way out no longer covers it. The job is shielded from the cancellation and joined through a
-    plain :class:`threading.Event` instead: the wait needs no ``await``, which a cancelled scope
-    would raise out of immediately.
+    way out no longer covers it. The job is shielded from the cancellation and, once the caller is
+    cancelled, joined inside a shielded ``anyio`` scope (:func:`_join`): a cancelled scope would
+    raise out of a bare ``await`` immediately. The caller stays suspended there, its locks held,
+    while the loop goes on serving everything else — every other client of the MCP server among
+    them.
 
     The wait has no bound, it only logs every :data:`JOIN_LOG_EVERY` seconds. A bound would give
     the lock up over a live writer exactly when the writer is slowest — the rebuild of a huge
@@ -1660,12 +1663,26 @@ async def joined_to_thread[T](job: Callable[[], T], abort: Callable[[], None] | 
             raise
         if abort is not None:
             abort()
-        while not finished.wait(JOIN_LOG_EVERY):
-            log.warning(
-                "a background index job is still running after the run was cancelled; "
-                "the sync lock is held until it finishes"
-            )
+        await _join(future, finished)
         raise
+
+
+async def _join[T](future: "asyncio.Future[T]", finished: threading.Event) -> None:
+    """Return once the job of a cancelled :func:`joined_to_thread` has ended, however many
+    times the caller is cancelled again meanwhile; the caller re-raises what cancelled it."""
+    with anyio.CancelScope(shield=True):
+        while not finished.is_set():
+            try:
+                done, _ = await asyncio.wait({future}, timeout=JOIN_LOG_EVERY)
+            except asyncio.CancelledError:
+                continue  # a bare task.cancel(), which the scope does not shield from
+            if not done:
+                log.warning(
+                    "a background index job is still running after the run was cancelled; "
+                    "the sync lock is held until it finishes"
+                )
+    if future.done() and not future.cancelled():
+        future.exception()  # the cancellation is what the caller hears, not the job's failure
 
 
 async def index_pending(conn: sqlite3.Connection, cfg: Config, chat: ChatRow) -> None:

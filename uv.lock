@@ -303,6 +303,7 @@ wheels = [
 name = "grepogram"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "snowballstemmer" },
@@ -343,6 +344,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=1.29,<2" },
     { name = "onnx", marker = "extra == 'onnx'" },

@@ -3245,20 +3245,24 @@ async def test_a_write_over_http_finishes_before_a_cancelled_call_is_let_go(
     app = tools.http_app(server, None)
     call = _rpc("tools/call", 1, name="sources_remove", arguments={"target": "chat:@news"})
     gone = asyncio.Event()
-    # the cancelled call blocks the loop until its thread ends, so a thread releases it
+    # released by a thread: a shutdown cancels the call from inside the `async with` exit below
     timer = threading.Timer(0.3, release.set)
     async with asyncio.timeout(30):
         async with server.session_manager.run():
             request = asyncio.create_task(_hang_up(app, call, gone))
             await _until(started)
-            timer.start()
             if how == "disconnect":
                 gone.set()
                 await request
-                # the request is over first; the server task then cancels the call, and that
-                # cancellation holds the loop until the thread is done
                 await asyncio.sleep(0.05)
-                assert log == ["released", "done"]
+                # the hung-up call is cancelled and waits for its thread with its locks held,
+                # while another client is served
+                status, _, _ = await _request(app, _rpc("tools/list", 2), token=None)
+                assert status == 200 and log == []
+                assert state.removal_lock.locked()
+                with pytest.raises(SyncInProgress), SyncLock(paths):
+                    pass
+            timer.start()
         assert log == ["released", "done"], "the manager stopped over a running write"
         if how == "shutdown":
             request.cancel()
@@ -3269,6 +3273,65 @@ async def test_a_write_over_http_finishes_before_a_cancelled_call_is_let_go(
     with SyncLock(paths), config.ConfigLock(paths):
         pass
     assert sys.stdout is not sys.stderr
+
+
+async def test_a_cancelled_write_over_stdio_holds_its_locks_and_answers_others(
+    state: tools.AppState, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stdio path of a cancel: ``notifications/cancelled`` cancels the call's scope."""
+    state.save_config(replace(CFG, sources=[Source(chat="@news")]))
+    started, release, log = _held(monkeypatch, sourcing, "remove_source")
+    server = tools.build_server()
+    async with asyncio.timeout(30), create_connected_server_and_client_session(server) as client:
+        # the session numbers its requests from 0, and `initialize` took that one
+        call = asyncio.create_task(client.call_tool("sources_remove", {"target": "chat:@news"}))
+        await _until(started)
+        await client.send_notification(
+            mcp_types.ClientNotification(
+                mcp_types.CancelledNotification(
+                    params=mcp_types.CancelledNotificationParams(requestId=1)
+                )
+            )
+        )
+        with pytest.raises(McpError, match="cancelled"):
+            await call
+        assert (await client.list_tools()).tools
+        assert log == [] and state.removal_lock.locked()
+        with pytest.raises(SyncInProgress), SyncLock(paths):
+            pass
+        release.set()
+        async with state.removal_lock:
+            assert log == ["released", "done"]
+    with SyncLock(paths), config.ConfigLock(paths):
+        pass
+    assert config.load(paths).sources == []
+
+
+async def test_a_cancelled_search_keeps_stdout_redirected_until_its_thread_ends(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    started, release = threading.Event(), threading.Event()
+    real = retrieval.search
+
+    def noisy(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        release.wait(10)
+        print("late noise")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval, "search", noisy)
+    before = sys.stdout
+    call = asyncio.create_task(tools.search("DNI", mode="lexical"))
+    await _until(started)
+    call.cancel()
+    await asyncio.sleep(0.05)
+    assert not call.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    captured = capfd.readouterr()
+    assert captured.out == "" and "late noise" in captured.err
+    assert sys.stdout is before
 
 
 async def test_a_slow_call_streams_its_headers_and_pings(

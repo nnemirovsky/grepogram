@@ -714,8 +714,8 @@ def guarded[**P](fn: Callable[P, ToolResult]) -> Callable[P, Coroutine[Any, Any,
     into results.
 
     FastMCP calls a plain function on the event loop, so the body goes through
-    :func:`grepogram.sync.joined_to_thread`: the loop stays free, and a cancelled call returns
-    only once the thread is done, with stdout still redirected and nothing left writing. The
+    :func:`grepogram.sync.joined_to_thread`: the loop stays free, a cancelled call included, which
+    returns only once the thread is done, with stdout still redirected and nothing left writing. The
     signature FastMCP reads is the wrapped function's.
     """
 
@@ -785,8 +785,10 @@ async def search(
     if _stale(state, cfg):
         synced, warnings = await _auto_sync(state, cfg)
     selected = filters.resolve_filters(state.conn, cfg, chats, since, until)
-    result = await asyncio.to_thread(
-        _retrieve, state, cfg, query, selected, k, mode, rerank, full, accounts
+    # joined, not abandoned: a cancelled search must not leave a thread running past the stdout
+    # redirect
+    result = await syncing.joined_to_thread(
+        functools.partial(_retrieve, state, cfg, query, selected, k, mode, rerank, full, accounts)
     )
     result = dataclasses.replace(result, warnings=[*warnings, *result.warnings], synced=synced)
     return asdict(result)
@@ -831,7 +833,7 @@ async def _auto_sync(state: AppState, cfg: Config) -> tuple[bool, list[str]]:
         if not _stale(state, cfg):
             log.debug("auto-sync: the index was refreshed while this call waited")
             return False, []
-        embedder = await asyncio.to_thread(state.embedder)
+        embedder = await syncing.joined_to_thread(state.embedder)
         async with state.telegrams() as accounts:
             await state.removals_done()
             report = await syncing.sync_all(
@@ -961,7 +963,7 @@ async def sync(budget_s: int = 45) -> ToolResult:
     cfg = state.config()
     if not cfg.sources:
         return {"error": "no sources are configured", "hint": NO_SOURCES_HINT}
-    embedder = await asyncio.to_thread(state.embedder)
+    embedder = await syncing.joined_to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
         await state.removals_done()
         report = await syncing.sync_all(
@@ -1476,7 +1478,7 @@ async def research_run(session_id: int) -> ToolResult:
     cfg = state.config()
     rdb = state.research_store(cfg)
     session = research.active_session(rdb, session_id)
-    embedder = await asyncio.to_thread(state.embedder)
+    embedder = await syncing.joined_to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
         await state.removals_done()
         state.research_running = True

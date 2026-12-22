@@ -20,6 +20,7 @@ classifiers = [
 dependencies = [
     "telethon>=1.45",
     "mcp>=1.29,<2",
+    "anyio>=4",
     "starlette>=0.27",
     "uvicorn>=0.31.1",
     "sqlite-vec",

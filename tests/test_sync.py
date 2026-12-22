@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import pytest
 import sqlite_vec
 from telethon import errors
@@ -5200,9 +5201,7 @@ async def test_a_cancelled_index_step_joins_its_worker_thread_first() -> None:
     """Cancelling the tool call must not leave a thread writing after the lock is released.
 
     ``await asyncio.to_thread(...)`` hands the job to the executor and then suspends, so a
-    cancellation delivered at that suspension abandons the future rather than the job; under an
-    ``anyio`` cancel scope — how the MCP server cancels a call — awaiting anything afterwards
-    raises at once, so the join cannot be an ``await``.
+    cancellation delivered at that suspension abandons the future rather than the job.
     """
     landed: list[str] = []
 
@@ -5259,9 +5258,7 @@ async def test_a_cancelled_index_step_waits_for_its_worker_however_long_it_takes
         return [r for r in list(caplog.records) if stalled in r.message]
 
     def release_once_it_has_logged_twice() -> None:
-        # on its own thread on purpose: once cancelled, the join waits on a plain
-        # threading.Event and so blocks the event loop, and nothing scheduled on the loop
-        # could ever let the job finish
+        # on its own thread, so a join that blocked the loop would still end
         while len(waited()) < 2:
             time.sleep(0.005)
         release.set()
@@ -5299,6 +5296,56 @@ async def test_a_cancelled_job_that_can_be_aborted_is_asked_to_stop() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert landed == ["aborted"]
+
+
+@pytest.mark.parametrize("how", ["task", "scope"])
+async def test_a_cancelled_join_leaves_the_loop_free_and_the_lock_held(
+    tmp_path: Path, how: str
+) -> None:
+    """The caller waits for its thread with its locks held while everything else on the loop
+    runs: a task cancelled once or again, and a cancelled ``anyio`` scope, alike."""
+    paths = Paths.under(tmp_path / "home")
+    paths.ensure_dirs()
+    running, release = threading.Event(), threading.Event()
+    landed: list[str] = []
+    scope = anyio.CancelScope()
+
+    def job() -> None:
+        running.set()
+        release.wait(10)
+        landed.append("job")
+        raise RuntimeError("the job's own failure, which the cancellation outranks")
+
+    async def call() -> None:
+        with scope, SyncLock(paths):
+            try:
+                await sync.joined_to_thread(job)
+            finally:
+                landed.append("unwound")
+
+    task = asyncio.create_task(call())
+    while not running.is_set():
+        await asyncio.sleep(0.005)
+    # were the loop blocked, nothing below would run before the thread gave up on its own
+    for _ in range(2):
+        if how == "task":
+            task.cancel()
+        else:
+            scope.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done() and landed == []
+        with pytest.raises(SyncInProgress), SyncLock(paths):
+            pass
+    release.set()
+    if how == "task":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await task
+        assert scope.cancelled_caught
+    assert landed == ["job", "unwound"]
+    with SyncLock(paths):
+        pass
 
 
 async def test_joined_to_thread_returns_the_result_and_propagates_failures() -> None:

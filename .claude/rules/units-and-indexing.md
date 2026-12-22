@@ -158,10 +158,12 @@ paths:
   exactly how this ships broken.
 - Work a sync — or a research pass (`media.run`, `research.discovery.discover` and `research.running.run`'s
   `discover_offline`, the MCP `research_discover` offline branch) — hands to a worker thread that
-  writes goes through `sync.joined_to_thread`, never bare `asyncio.to_thread`: an `anyio` cancel scope (how the MCP server cancels a tool call) abandons
+  writes goes through `sync.joined_to_thread`, never bare `asyncio.to_thread` (the MCP server uses it for its read-only threads too, so none outlives the stdout redirect): an `anyio` cancel scope (how the MCP server cancels a tool call) abandons
   the future rather than the job, and the `SyncLock` must not be released while a detached thread
-  still writes. The join is a `threading.Event` — a cancelled scope raises out of every `await`,
-  so it cannot be one — and it is **not** bounded: a bound would give the lock up over a live
+  still writes. A cancelled caller awaits the job inside a shielded
+  `anyio.CancelScope` (a bare `await` raises out of a cancelled scope), so its locks stay held
+  while the event loop goes on serving others, and a second cancellation does not end the wait.
+  The wait is **not** bounded: a bound would give the lock up over a live
   writer in exactly the case it exists for (a big rebuild, an embedding backlog), and the next
   process would start writing against a database this one has not finished with. What keeps the
   wait short is the `abort` callback: the embedding step is paced by `SyncBudget`, so a
