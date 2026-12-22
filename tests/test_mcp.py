@@ -4,6 +4,7 @@ import fcntl
 import json
 import logging
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -18,6 +19,7 @@ from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 from mcp import types as mcp_types
 from mcp.server.elicitation import AcceptedElicitation, CancelledElicitation, DeclinedElicitation
 from mcp.server.fastmcp import FastMCP
@@ -1564,6 +1566,290 @@ def test_instructions_carry_the_playbook() -> None:
     assert "forwards and copies of one post are one source" in text
     assert "not independent confirmation" in text
     assert "Name the account a claim came through" in text
+
+
+TOKEN = "s3cret-bearer-token"
+INIT = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {},
+    "clientInfo": {"name": "test", "version": "0"},
+}
+
+
+async def _request(
+    app: Any,
+    message: str,
+    *,
+    token: str | bytes | None = TOKEN,
+    host: str = "127.0.0.1:8765",
+    origin: str | None = None,
+    authorization: bytes | None = None,
+) -> tuple[int, dict[bytes, bytes], bytes]:
+    """One POST to the ASGI app, with no session id; ``(status, headers, body)``."""
+    headers = [
+        (b"host", host.encode()),
+        (b"content-type", b"application/json"),
+        (b"accept", b"application/json, text/event-stream"),
+    ]
+    if token is not None:
+        raw = token.encode() if isinstance(token, str) else token
+        authorization = b"Bearer " + raw
+    if authorization is not None:
+        headers.append((b"authorization", authorization))
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8765),
+    }
+    done = asyncio.Event()
+    pending = [{"type": "http.request", "body": message.encode(), "more_body": False}]
+    sent: list[Any] = []
+
+    async def receive() -> Any:
+        if pending:
+            return pending.pop()
+        await done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: Any) -> None:
+        sent.append(event)
+        if event["type"] == "http.response.body" and not event.get("more_body", False):
+            done.set()
+
+    await asyncio.wait_for(app(scope, receive, send), 30)
+    assert sent[0]["type"] == "http.response.start"
+    body = b"".join(event.get("body", b"") for event in sent[1:])
+    return sent[0]["status"], dict(sent[0]["headers"]), body
+
+
+def _sse(body: bytes) -> dict[str, Any]:
+    (data,) = [line[5:] for line in body.decode().splitlines() if line.startswith("data:")]
+    reply: dict[str, Any] = json.loads(data)
+    return reply
+
+
+async def test_http_calls_need_no_session(
+    state: tools.AppState, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = tools.build_server(http=True)
+    assert server.settings.stateless_http and not server.settings.json_response
+    app = tools.http_app(server, TOKEN)
+    async with server.session_manager.run():
+        status, headers, body = await _request(app, _rpc("initialize", 1, **INIT))
+        assert status == 200 and headers[b"content-type"].startswith(b"text/event-stream")
+        assert b"mcp-session-id" not in headers
+        assert _sse(body)["result"]["serverInfo"]["name"] == "grepogram"
+        status, _, body = await _request(app, _rpc("tools/list", 2))
+        assert status == 200 and len(_sse(body)["result"]["tools"]) == 18
+        call = _rpc("tools/call", 3, name="search", arguments={"query": "DNI", "mode": "lexical"})
+        status, _, body = await _request(app, call)
+        assert status == 200 and _sse(body)["result"]["structuredContent"]["hits"]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        None,
+        b"",
+        b"Bearer",
+        b"Bearer ",
+        b"Bearer wrong",
+        f"Basic {TOKEN}".encode(),
+        TOKEN.encode(),
+        f"Bearer {TOKEN}x".encode(),
+        "Bearer пароль".encode(),
+        b"Bearer \xff\xfe",
+    ],
+)
+async def test_http_refuses_a_missing_or_wrong_bearer(
+    state: tools.AppState, authorization: bytes | None
+) -> None:
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, TOKEN)
+    async with server.session_manager.run():
+        status, headers, body = await _request(
+            app, _rpc("tools/list", 1), token=None, authorization=authorization
+        )
+    assert status == 401 and headers[b"www-authenticate"] == b"Bearer" and body == b""
+
+
+async def test_http_takes_a_non_ascii_token_and_any_case_of_the_scheme(
+    state: tools.AppState,
+) -> None:
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, "пароль")
+    async with server.session_manager.run():
+        status, _, _ = await _request(
+            app,
+            _rpc("tools/list", 1),
+            token=None,
+            authorization=b"bearer " + "пароль".encode(),
+        )
+    assert status == 200
+
+
+@pytest.mark.parametrize("token", ["", "  \n"])
+def test_a_blank_token_is_no_token(token: str) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None: ...
+
+    with pytest.raises(ValueError):
+        tools.BearerAuth(app, token)
+
+
+async def test_http_checks_host_and_origin(state: tools.AppState) -> None:
+    server = tools.build_server(
+        http=True,
+        allowed_hosts=["mcp.example.org"],
+        allowed_origins=["https://app.example.org"],
+    )
+    app = tools.http_app(server, None)
+    message = _rpc("tools/list", 1)
+    async with server.session_manager.run():
+
+        async def status(host: str = "mcp.example.org", origin: str | None = None) -> int:
+            return (await _request(app, message, token=None, host=host, origin=origin))[0]
+
+        assert await status() == 200
+        assert await status(origin="https://app.example.org") == 200
+        assert await status(origin="https://evil.example.net") == 403
+        assert await status(host="evil.example.net") == 421
+        assert await status(host="127.0.0.1:8765") == 421, "the given hosts replace the default"
+
+
+async def test_http_defaults_serve_loopback_names_and_no_origin(state: tools.AppState) -> None:
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, None)
+    message = _rpc("tools/list", 1)
+    async with server.session_manager.run():
+        for host in ("127.0.0.1:8765", "localhost:1", "[::1]:8765"):
+            assert (await _request(app, message, token=None, host=host))[0] == 200, host
+        assert (await _request(app, message, token=None, host="example.org"))[0] == 421
+        refused = await _request(app, message, token=None, origin="http://localhost:8765")
+        assert refused[0] == 403
+
+
+async def test_bearer_passes_lifespan_through_and_closes_other_scopes() -> None:
+    seen: list[str] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        seen.append(scope["type"])
+
+    sent: list[Any] = []
+
+    async def receive() -> Any:
+        return {}
+
+    async def send(event: Any) -> None:
+        sent.append(event)
+
+    guard = tools.BearerAuth(app, TOKEN)
+    await guard({"type": "lifespan"}, receive, send)
+    await guard({"type": "websocket", "headers": []}, receive, send)
+    assert seen == ["lifespan"]
+    assert sent == [{"type": "websocket.close", "code": 1008}]
+
+
+def _serve_nothing(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Stand in for uvicorn's run loop; what ``main`` handed it."""
+    seen: dict[str, Any] = {}
+
+    def fake_run(self: uvicorn.Server) -> None:
+        seen["config"] = self.config
+        seen["bound"] = tools._bound
+        seen["redirected"] = sys.stdout is sys.stderr
+        print("noise")
+
+    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
+    return seen
+
+
+def _main(argv: list[str]) -> None:
+    mcp_logger = logging.getLogger("mcp")
+    level = mcp_logger.level
+    try:
+        tools.main(argv)
+    finally:
+        mcp_logger.setLevel(level)
+
+
+@pytest.mark.parametrize("token", [None, "", "   ", TOKEN])
+def test_main_serves_http_on_loopback(
+    tmp_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    token: str | None,
+) -> None:
+    config.save(Config(telegram=KEYS), Paths.from_env())
+    if token is None:
+        monkeypatch.delenv(tools.TOKEN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tools.TOKEN_ENV, token)
+    seen = _serve_nothing(monkeypatch)
+    handler = signal.getsignal(signal.SIGTERM)
+    _main(["--http", "-v"])
+    served = seen["config"]
+    assert (served.host, served.port) == ("127.0.0.1", 8765)
+    assert served.log_config is None and served.access_log is False and served.lifespan == "on"
+    assert isinstance(served.app, tools.BearerAuth) == (token == TOKEN)
+    assert seen["redirected"] is True and seen["bound"] is not None
+    assert tools._bound is None and signal.getsignal(signal.SIGTERM) is handler
+    captured = capfd.readouterr()
+    logged = Paths.from_env().log_file.read_text(encoding="utf-8")
+    assert captured.out == ""
+    assert ("every local process" in logged) == (token != TOKEN)
+    assert TOKEN not in logged and TOKEN not in captured.err
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "", "192.0.2.1", "example.org"])
+@pytest.mark.parametrize("token", [None, "", " \t "])
+def test_main_refuses_to_serve_other_machines_without_a_token(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, host: str, token: str | None
+) -> None:
+    if token is None:
+        monkeypatch.delenv(tools.TOKEN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(tools.TOKEN_ENV, token)
+    seen = _serve_nothing(monkeypatch)
+    with pytest.raises(SystemExit) as info:
+        _main(["--http", "--host", host])
+    assert tools.TOKEN_ENV in str(info.value)
+    assert not seen and tools._bound is None
+
+
+def test_main_serves_other_machines_with_a_token(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config.save(Config(telegram=KEYS), Paths.from_env())
+    monkeypatch.setenv(tools.TOKEN_ENV, TOKEN)
+    seen = _serve_nothing(monkeypatch)
+    _main(["--http", "--host", "0.0.0.0", "--port", "9000", "--allowed-host", "mcp.example.org"])
+    assert (seen["config"].host, seen["config"].port) == ("0.0.0.0", 9000)
+    assert isinstance(seen["config"].app, tools.BearerAuth)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--host", "0.0.0.0"], ["--port", "1"], ["--allowed-host", "a"], ["--allowed-origin", "b"]],
+)
+def test_main_refuses_http_flags_without_http(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        tools.main(argv)
+    assert info.value.code == 2
+    assert "need --http" in capsys.readouterr().err
 
 
 async def test_server_lists_the_eighteen_tools_over_a_session(state: tools.AppState) -> None:

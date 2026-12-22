@@ -1,4 +1,4 @@
-"""The MCP server: the search engine as tools for Claude Code, spoken over stdio.
+"""The MCP server: the search engine as tools for Claude Code, over stdio or streamable HTTP.
 
 :func:`build_server` registers the eighteen tools of the contract on a
 :class:`~mcp.server.fastmcp.FastMCP` named ``grepogram`` whose ``instructions`` carry the agent
@@ -15,6 +15,12 @@ stdout is the protocol. Logging goes to stderr and the log file only, :func:`mai
 stdout to stderr while the server starts, and :data:`stdout_to_stderr` does the same around
 every tool body (:func:`guarded` / :func:`guarded_async`), so a stray ``print`` deep in a library
 cannot corrupt a JSON-RPC frame.
+
+``grepogram-mcp --http`` serves the same tools over streamable HTTP, stateless (no MCP session, so
+a restart or a reconnect breaks nothing) with every response an SSE stream. Three checks stand in
+front of it: the ``Host`` and ``Origin`` allow lists against DNS rebinding
+(``TransportSecuritySettings``) and, when ``GREPOGRAM_MCP_TOKEN`` is set, a bearer token
+(:class:`BearerAuth`). Without a token only a loopback address is served.
 
 The tools that talk to Telegram (``sync``, ``dialogs``, ``sources_add``, ``research_discover``,
 ``research_run``), ``research_approve``, which waits for the user's answer, and ``search``, which
@@ -50,8 +56,12 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hmac
 import inspect
+import ipaddress
 import logging
+import os
+import signal
 import sqlite3
 import sys
 import threading
@@ -68,12 +78,15 @@ from collections.abc import (
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from types import TracebackType
+from types import FrameType, TracebackType
 from typing import Any, TextIO, TypedDict
 
+import uvicorn
 from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 from telethon import errors as tg_errors
 
 from grepogram import config, consent, db, embed, filters, research, research_db, tg
@@ -108,6 +121,11 @@ from grepogram.tg import AuthRequired, OtherUser, SessionError
 log = logging.getLogger(__name__)
 
 SERVER_NAME = "grepogram"
+TOKEN_ENV = "GREPOGRAM_MCP_TOKEN"
+HTTP_HOST = "127.0.0.1"
+HTTP_PORT = 8765
+ALLOWED_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+"""The ``Host`` headers the HTTP server answers to when no ``--allowed-host`` names others."""
 INSTRUCTIONS = """\
 grepogram searches a local index of the Telegram chats the user opted in to: hybrid retrieval \
 (stemmed BM25 fused with dense embeddings, then a cross-encoder rerank) over conversation \
@@ -1479,28 +1497,170 @@ TOOLS: tuple[Callable[..., Any], ...] = (
 # --- server ----------------------------------------------------------------------------------
 
 
-def build_server() -> FastMCP[Any]:
-    """A ``grepogram`` FastMCP server with the eighteen tools; docstrings are the descriptions."""
-    server: FastMCP[Any] = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
+def build_server(
+    http: bool = False,
+    *,
+    allowed_hosts: Sequence[str] = ALLOWED_HOSTS,
+    allowed_origins: Sequence[str] = (),
+) -> FastMCP[Any]:
+    """A ``grepogram`` FastMCP server with the eighteen tools; docstrings are the descriptions.
+
+    With ``http`` it is set up for streamable HTTP: stateless, answering with SSE streams, and
+    refusing a ``Host`` outside ``allowed_hosts`` (``host`` or ``host:*``) or an ``Origin``
+    outside ``allowed_origins``; a request without an ``Origin`` passes.
+    """
+    options: dict[str, Any] = {}
+    if http:
+        options = {
+            "stateless_http": True,
+            "json_response": False,
+            "transport_security": TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=list(allowed_hosts),
+                allowed_origins=list(allowed_origins),
+            ),
+        }
+    server: FastMCP[Any] = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS, **options)
     for tool in TOOLS:
         server.add_tool(tool, description=inspect.cleandoc(tool.__doc__ or ""))
     return server
 
 
+# --- HTTP ------------------------------------------------------------------------------------
+
+
+class BearerAuth:
+    """Pure ASGI middleware: every HTTP request carries ``Authorization: Bearer <token>``.
+
+    It only reads the request's headers and hands ``receive`` and ``send`` on untouched, so
+    responses stream as the app sends them, and ``lifespan`` passes through to start the session
+    manager. Any other kind of connection is closed.
+    """
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        if not token.strip():
+            raise ValueError("an empty bearer token authorizes nobody")
+        self.app = app
+        self._token = token.strip().encode("utf-8", "surrogateescape")
+
+    def _authorized(self, scope: Scope) -> bool:
+        sent = [value for name, value in scope["headers"] if name.lower() == b"authorization"]
+        if len(sent) != 1:
+            return False
+        scheme, _, credential = sent[0].partition(b" ")
+        return scheme.lower() == b"bearer" and hmac.compare_digest(credential.strip(), self._token)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan" or (scope["type"] == "http" and self._authorized(scope)):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        headers = [(b"www-authenticate", b"Bearer"), (b"content-length", b"0")]
+        await send({"type": "http.response.start", "status": 401, "headers": headers})
+        await send({"type": "http.response.body", "body": b""})
+
+
+def http_app(server: FastMCP[Any], token: str | None) -> ASGIApp:
+    """The ASGI app of a ``build_server(http=True)`` server, behind :class:`BearerAuth` when
+    there is a ``token``."""
+    app = server.streamable_http_app()
+    return app if token is None else BearerAuth(app, token)
+
+
+def _is_loopback(host: str) -> bool:
+    """Whether binding ``host`` is reachable from this machine only. A name other than
+    ``localhost``, a wildcard and an empty string (every interface) are not."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _exit_on_signal(signum: int, frame: FrameType | None) -> None:
+    raise SystemExit(0)
+
+
+def _serve_http(app: ASGIApp, host: str, port: int) -> None:
+    """Run ``app`` under uvicorn until SIGINT or SIGTERM.
+
+    ``log_config=None`` leaves uvicorn's loggers to the handlers :func:`setup_logging` installed
+    (its own configuration writes the access log to stdout), and the access log is off.
+    """
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_config=None,
+            access_log=False,
+            lifespan="on",
+            ws="none",
+        )
+    )
+    # uvicorn shuts down gracefully, then raises the signal again for whoever handled it before;
+    # the default SIGTERM action would kill the process ahead of the cleanup in `main`.
+    previous = signal.signal(signal.SIGTERM, _exit_on_signal)
+    try:
+        with contextlib.suppress(KeyboardInterrupt):
+            server.run()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    """Entry point of ``grepogram-mcp``: serve the tools over stdio until the client hangs up.
+    """Entry point of ``grepogram-mcp``: serve the tools over stdio until the client hangs up,
+    or with ``--http`` over streamable HTTP until the process is stopped.
 
     Logging goes to stderr and the log file; stdout is redirected to stderr while the state
     loads and the server is built, and again while it shuts down, so nothing but the protocol
-    reaches it. A broken config or an index from a newer schema stops the start with a message.
+    reaches it (over HTTP, for the whole run). A broken config or an index from a newer schema
+    stops the start with a message, and so does ``--http`` on a non-loopback ``--host`` without
+    ``GREPOGRAM_MCP_TOKEN``.
     """
     parser = argparse.ArgumentParser(
-        prog="grepogram-mcp", description="grepogram MCP server for Claude Code (stdio)."
+        prog="grepogram-mcp",
+        description="grepogram MCP server for Claude Code (stdio, or streamable HTTP).",
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="Log at DEBUG level instead of INFO."
     )
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help=f"Serve streamable HTTP at /mcp instead of stdio. {TOKEN_ENV} sets the bearer token.",
+    )
+    parser.add_argument("--host", help=f"Address to bind with --http (default {HTTP_HOST}).")
+    parser.add_argument("--port", type=int, help=f"Port for --http (default {HTTP_PORT}).")
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        metavar="HOST[:PORT]",
+        help="A Host header to answer to with --http; host:* takes any port. Repeatable; the "
+        f"ones given replace the default ({', '.join(ALLOWED_HOSTS)}).",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        metavar="ORIGIN",
+        help="An Origin header to accept with --http. Repeatable; without it a request that "
+        "carries one is refused.",
+    )
     args = parser.parse_args(argv)
+    http_only = (args.host, args.port, args.allowed_host, args.allowed_origin)
+    if not args.http and any(value is not None for value in http_only):
+        parser.error("--host, --port, --allowed-host and --allowed-origin need --http")
+    host = HTTP_HOST if args.host is None else args.host
+    port = HTTP_PORT if args.port is None else args.port
+    token = os.environ.get(TOKEN_ENV, "").strip() or None
+    if args.http and token is None and not _is_loopback(host):
+        raise SystemExit(
+            f"error: --host {host!r} is reachable from other machines; set {TOKEN_ENV} "
+            "or bind a loopback address"
+        )
     paths = Paths.from_env()
     setup_logging(paths, logging.DEBUG if args.verbose else logging.INFO)
     if not args.verbose:
@@ -1511,10 +1671,24 @@ def main(argv: Sequence[str] | None = None) -> None:
         except (ConfigError, db.SchemaError, db.ExtensionsUnsupported) as exc:
             raise SystemExit(f"error: {exc}") from exc
         bind(state)
-        server = build_server()
-    log.info("grepogram-mcp serving %s over stdio", paths.db_file)
+        if args.http:
+            server = build_server(
+                http=True,
+                allowed_hosts=args.allowed_host or ALLOWED_HOSTS,
+                allowed_origins=args.allowed_origin or (),
+            )
+        else:
+            server = build_server()
+    transport = f"HTTP on {host} port {port}" if args.http else "stdio"
+    log.info("grepogram-mcp serving %s over %s", paths.db_file, transport)
+    if args.http and token is None:
+        log.warning("%s is not set: every local process can call this server", TOKEN_ENV)
     try:
-        server.run(transport="stdio")
+        if args.http:
+            with contextlib.redirect_stdout(sys.stderr):
+                _serve_http(http_app(server, token), host, port)
+        else:
+            server.run(transport="stdio")
     finally:
         with contextlib.redirect_stdout(sys.stderr):
             unbind()

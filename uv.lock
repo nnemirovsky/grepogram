@@ -307,9 +307,11 @@ dependencies = [
     { name = "mcp" },
     { name = "snowballstemmer" },
     { name = "sqlite-vec" },
+    { name = "starlette" },
     { name = "telethon" },
     { name = "tomli-w" },
     { name = "typer" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -342,7 +344,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
-    { name = "mcp", specifier = ">=1.2,<2" },
+    { name = "mcp", specifier = ">=1.29,<2" },
     { name = "onnx", marker = "extra == 'onnx'" },
     { name = "onnxruntime", marker = "extra == 'onnx'" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin' and extra == 'media'" },
@@ -351,11 +353,13 @@ requires-dist = [
     { name = "sentence-transformers", marker = "extra == 'dense'" },
     { name = "snowballstemmer" },
     { name = "sqlite-vec" },
+    { name = "starlette", specifier = ">=0.27" },
     { name = "telethon", specifier = ">=1.45" },
     { name = "tomli-w" },
     { name = "torch", marker = "extra == 'dense'" },
     { name = "transformers", marker = "extra == 'onnx'" },
     { name = "typer" },
+    { name = "uvicorn", specifier = ">=0.31.1" },
 ]
 provides-extras = ["dense", "media", "onnx"]
 
