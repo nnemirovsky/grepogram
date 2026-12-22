@@ -2023,7 +2023,7 @@ def _rpc(method: str, request_id: int | None = None, **params: object) -> str:
     return json.dumps(frame)
 
 
-def test_server_speaks_json_rpc_over_real_stdio(tmp_home: Path) -> None:
+def test_server_speaks_json_rpc_over_real_stdio(tmp_home: Path, tmp_path: Path) -> None:
     config.save(Config(telegram=KEYS), Paths.from_env())
     frames = [
         _rpc(
@@ -2036,23 +2036,40 @@ def test_server_speaks_json_rpc_over_real_stdio(tmp_home: Path) -> None:
         _rpc("notifications/initialized"),
         _rpc("tools/list", 2),
     ]
-    completed = subprocess.run(
-        [sys.executable, "-c", "from grepogram.mcp import main; main()"],
-        input="\n".join(frames) + "\n",
-        capture_output=True,
-        text=True,
-        timeout=120,
-        env={**os.environ, "GREPOGRAM_HOME": str(tmp_home), "GREPOGRAM_FAKE_MODELS": "1"},
-    )
-    assert completed.returncode == 0, completed.stderr
-    lines = [line for line in completed.stdout.splitlines() if line.strip()]
-    replies = [json.loads(line) for line in lines]
+    replies = []
+    with (
+        (tmp_path / "stderr").open("w+") as stderr,
+        subprocess.Popen(
+            [sys.executable, "-c", "from grepogram.mcp import main; main()"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            env={**os.environ, "GREPOGRAM_HOME": str(tmp_home), "GREPOGRAM_FAKE_MODELS": "1"},
+        ) as process,
+    ):
+        assert process.stdin is not None and process.stdout is not None
+        stuck = threading.Timer(120, process.kill)
+        stuck.start()
+        process.stdin.write("\n".join(frames) + "\n")
+        process.stdin.flush()
+        for line in process.stdout:
+            if not line.strip():
+                continue
+            replies.append(json.loads(line))
+            if replies[-1].get("id") == 2:
+                process.stdin.close()  # not earlier: the server drops unanswered calls at EOF
+        returncode = process.wait()
+        stuck.cancel()
+        stderr.seek(0)
+        log = stderr.read()
+    assert returncode == 0, log
     by_id = {reply["id"]: reply for reply in replies if "id" in reply}
     assert by_id[1]["result"]["serverInfo"]["name"] == "grepogram"
     assert by_id[1]["result"]["instructions"] == tools.INSTRUCTIONS
     listed = by_id[2]["result"]["tools"]
     assert sorted(tool["name"] for tool in listed) == sorted(tool.__name__ for tool in tools.TOOLS)
-    assert "grepogram-mcp serving" in completed.stderr
+    assert "grepogram-mcp serving" in log
 
 
 # --- stopping the HTTP server ------------------------------------------------------------------
