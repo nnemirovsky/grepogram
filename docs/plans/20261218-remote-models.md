@@ -526,16 +526,33 @@ Relevance and the metrics are defined in the module docstring.
 
 ### Task 11: Verify acceptance criteria
 
-- [ ] a config without the new keys behaves exactly as before
-- [ ] each remote model stays off until `models remote` confirms it, and stops again when its
+**Files:**
+- Modify: `grepogram/remote.py`, `tests/test_remote.py` (the fix below)
+
+Checked by driving the CLI and the MCP server against loopback stubs in a throwaway home.
+
+- [x] a config without the new keys behaves exactly as before
+- [x] each remote model stays off until `models remote` confirms it, and stops again when its
   endpoint URL or model changes
-- [ ] remote failures degrade search, rerank, the embedding pass and OCR; nothing crashes
-- [ ] with a local query embedder no query reaches a remote endpoint, and a query embedder that
+- [x] remote failures degrade search, rerank, the embedding pass and OCR; nothing crashes
+- [x] with a local query embedder no query reaches a remote endpoint, and a query embedder that
   fails the parity check never answers a dense search
-- [ ] no message text or API key appears in a log line or exception from the remote layer
-- [ ] run the full suite: `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`,
+- [x] no message text or API key appears in a log line or exception from the remote layer
+- [x] run the full suite: `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`,
   `uv run mypy`
-- [ ] `claude plugin validate .` and `claude plugin validate plugin/.claude-plugin/plugin.json`
+- [x] `claude plugin validate .` and `claude plugin validate plugin/.claude-plugin/plugin.json`
+- [x] ➕ the suite, lint and typing pass in an environment synced as CI does it (`--locked
+  --group dev`, no extras)
+- [x] ➕ an answer whose body trickles in is cut off at the retry budget; httpx's timeout is per
+  read, so such an endpoint held a search open for as long as it kept sending
+
+⚠️ Found and left open:
+- a pass already running (`embed`, `sync`, `extract`) keeps the confirmation it started with:
+  `models local` or a changed endpoint stops the next command or tool call, not that pass, which
+  goes on sending until it ends
+- a third-party int8 ONNX `bge-m3` measured a parity of 0.9796 on short synthetic texts, just
+  under `QUERY_PARITY_MIN` = 0.98; measure the README recipe's file on the real index before
+  relying on the ONNX backend
 
 ### Task 12: [Final] Update documentation
 
