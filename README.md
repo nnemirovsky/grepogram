@@ -79,9 +79,9 @@ in a second one beside it.
 
 ## Requirements
 
-- macOS. On Apple Silicon the models run on Metal (`mps`), otherwise on the CPU, and the default
-  paths follow macOS conventions. The code runs elsewhere with `GREPOGRAM_HOME` set, but that is
-  untested.
+- macOS, or a Linux server through [deploy/](deploy/README.md). On Apple Silicon the models run
+  on Metal (`mps`), otherwise on the CPU, and the default paths follow macOS conventions, so set
+  `GREPOGRAM_HOME` elsewhere. Linux has no Vision OCR.
 - [uv](https://docs.astral.sh/uv/). The project pins CPython 3.12 (`torch` and `sqlite-vec`
   wheels); uv installs it. The interpreter's `sqlite3` module must be able to load extensions,
   because sqlite-vec is one: uv's own managed builds and Homebrew's `python@3.12` can, while
@@ -1136,14 +1136,15 @@ grepogram on an always-on server that syncs by itself while you search from a la
 shared by several clients of yours. It serves the same eighteen tools as streamable HTTP at `/mcp`.
 Each request stands alone (there is no MCP session to lose on a restart) and replies are streamed,
 with a ping every 15 seconds while a long call runs, so a proxy does not drop the connection as
-idle.
+idle. A ping is not progress to the client, so a client that sends a progress token is also told
+every 30 seconds that its call is still working (over stdio too).
 
 | flag | default | meaning |
 |---|---|---|
 | `--http` | off | serve HTTP instead of stdio |
 | `--host` | `127.0.0.1` | the address to bind |
 | `--port` | `8765` | the port to bind |
-| `--allowed-host HOST[:PORT]` | `127.0.0.1:*`, `localhost:*`, `[::1]:*` | a `Host` header to answer to, `host:*` for any port. Repeatable, and the ones given replace the defaults |
+| `--allowed-host HOST[:PORT]` | `127.0.0.1`, `localhost`, `[::1]`, each bare and with `:*` | a `Host` header to answer to, `host:*` for any port (the header must then carry one, so name the bare host too for port 80 or 443). Repeatable, and the ones given replace the defaults |
 | `--allowed-origin ORIGIN` | none | an `Origin` header to accept. Repeatable. A request with any other `Origin` is refused, one without is fine |
 
 The last four need `--http`.
@@ -1152,7 +1153,15 @@ The last four need `--http`.
 `Authorization: Bearer <token>`, or it gets 401. Without it the server starts only on a loopback
 `--host`, and then every process on the machine can call it. A wrong `Host` gets 421 and a wrong
 `Origin` 403. grepogram does not serve TLS, so anything beyond loopback needs a tunnel or a proxy
-in front of it that does.
+in front of it that does. The proxy should also limit connections and the time a client has to send
+its headers: the server itself does neither, and the token is checked only once the headers are
+complete.
+
+**Long calls and cancelling.** Claude Code gives a remote call 60 seconds to start answering and
+drops one that sends no progress for five minutes. Give the server's entry `"timeout": 1800000`
+(milliseconds), which also caps a call at that. An MCP cancel notification (`notifications/cancelled`)
+does nothing over HTTP, where each request stands alone: only closing the call's connection, or
+stopping the server, cancels it. `research_stop` voids the approvals a run has not used yet.
 
 **Try it locally.** This starts a server with a throwaway token, lists its tools and stops it
 (from a checkout, write `uv run grepogram-mcp`):
@@ -1178,7 +1187,9 @@ connects to it.
 **Approvals and permissions.** Over HTTP there is no approval dialog: `research_approve` hands the
 agent the confirmation token in its first result. The client's permission prompt is then the only
 human gate, so never auto-allow `research_approve`, `research_run`, `sources_add`,
-`sources_remove` or `sync` for an HTTP server, and do not allow the whole server at once.
+`sources_remove`, `research_exclude` or `sync` for an HTTP server, and do not allow the whole
+server at once. A `grepogram` command in a tool's hint or `command` field is for the server's own
+shell, not the client's.
 [PRIVACY.md](PRIVACY.md#running-it-on-a-server) says who can read what when the server is remote.
 
 ## Configuration
@@ -1343,7 +1354,8 @@ admission_timeout_days = 30            # an unanswered admission request is give
 
 `GREPOGRAM_HOME=<dir>` puts every file (`config.toml`, `config.lock`, `session.session`,
 `sessions/`, `index.db`, `research.db`, `sync.lock`, `logs/`) under one directory; the tests use it. `GREPOGRAM_FAKE_MODELS=1`
-swaps both models for deterministic fakes (tests and CI only).
+swaps both models for deterministic fakes (tests and CI only). `GREPOGRAM_MCP_TOKEN` is the bearer
+token of `grepogram-mcp --http`, see [MCP over HTTP](#mcp-over-http).
 
 ## How Search Works
 
@@ -1516,7 +1528,9 @@ once with `SyncInProgress`; a research run reports `stopped_by: sync_busy` rathe
 `search` auto-sync turns it into a warning. Inside the MCP server, syncs queue instead: a `search` that finds the index stale while
 another tool call is already syncing waits for it — for at most `auto_sync_budget_s` seconds —
 and then searches the fresh index; a sync still running after that is reported as a warning and
-the search runs on the index as it is. A sync resolves its sources from the config as it is once
+the search runs on the index as it is. `sources_remove` calls queue behind each other, a sync or a
+stale `search` waits for a removal in progress (a `search` within the same budget), and a removal
+asked for during a `research_run` is refused. A sync resolves its sources from the config as it is once
 it holds the lock, so a source removed while the sync was still loading its model or connecting
 is not fetched again. Chats
 Telegram refuses (left, kicked, private) are marked `unavailable`, retried on every sync, and

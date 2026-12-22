@@ -178,7 +178,8 @@ more than the index holds:
 
 This is personal data of the people in your chats, not only yours. It leaves your machine only as
 part of that conversation, under your agreement with Anthropic, and only for what a command
-returned; the one other way out is [a remote model you confirmed](#remote-models). The tools search
+returned; the other ways out are [a remote model you confirmed](#remote-models) and, if you serve
+MCP over HTTP, the network path to the client ([Running it on a server](#running-it-on-a-server)). The tools search
 and read; they do not send messages.
 
 The plugin's skills and its setup command pre-allow only the commands that change nothing on your account or in your
