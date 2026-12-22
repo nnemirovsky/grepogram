@@ -67,7 +67,8 @@ paths:
   which writes `research.approval.approval_summary` there and reads the typed-back code;
   `elicitation` — the MCP `research_approve` on a client with a dialog, granting only on an
   accepted answer whose strict-boolean `approve` is `true` (decline, cancel, an unticked box and
-  any failure grant nothing, and such a client cannot use a token); and `confirm` — the CLI's
+  any failure grant nothing, and such a client cannot use a token. Over HTTP no client has a
+  dialog); and `confirm` — the CLI's
   `--confirm <token>` or the MCP `confirm` argument on a client without a dialog, valid only
   for the token of the summary rebuilt at confirm time (`grepogram.consent`). The agent is
   expected to show the user the summary and confirm on their say-so; the gate that makes that a

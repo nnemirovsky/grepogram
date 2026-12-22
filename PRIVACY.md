@@ -1,9 +1,9 @@
 # Privacy
 
-grepogram is a local tool. It indexes the Telegram chats you choose on your own machine and
-answers searches over them for an agent such as Claude Code, through its CLI or its MCP server.
-There is no grepogram server, account or telemetry: the project operates no service that
-receives your data. The models it uses run on your machine unless you configure a remote one and
+grepogram is a local tool. It indexes the Telegram chats you choose on your own machine (or on a
+server you run, see [Running it on a server](#running-it-on-a-server)) and answers searches over
+them for an agent such as Claude Code, through its CLI or its MCP server. There is no hosted
+grepogram service, account or telemetry: the project operates nothing that receives your data. The models it uses run on your machine unless you configure a remote one and
 confirm it; [Remote models](#remote-models) says what each of those receives.
 
 This document covers the `grepogram` CLI, the `grepogram-mcp` server and the Claude Code plugin
@@ -199,6 +199,34 @@ Your Telegram `api_id`, `api_hash`, login code and 2FA password never go to Clau
   and never into the chat.
 
 If you do not want chat content in a conversation, do not run searches from it.
+
+## Running it on a server
+
+By default the MCP server talks to its client over stdio and opens no port. `grepogram-mcp --http`
+makes it listen, so that a client on another machine can call the same tools. The recipe in
+[deploy/](deploy/README.md) runs it that way. Then:
+
+- **The server holds everything.** The Telegram sessions, `config.toml`, the index and the research
+  store live there. Whoever administers that machine, or gets a copy of its data volume or a backup
+  of it, can read your indexed chats and use your accounts.
+- **Queries and results cross the network.** Each tool call carries its arguments (search queries,
+  chat names, research questions) to the server and its results (message text, sender names, chat
+  titles, links) back to the client.
+- **A proxy that terminates TLS can read them.** grepogram serves plain HTTP. Behind Cloudflare
+  Tunnel and Access, as in the recipe, TLS from the client ends at Cloudflare's edge, so Cloudflare
+  can see every query and result, and the bearer token and Access service token sent with them.
+  Traffic goes on to your server inside the encrypted tunnel, and from the connector to grepogram
+  as plain HTTP on the private container network. The same holds for any other reverse proxy:
+  whoever runs the machine where TLS ends can read the traffic. Cloudflare's own handling and
+  retention are set by your agreement with it.
+- **Without TLS anyone on the path can read them.** Do not expose the plain HTTP port beyond a
+  network you trust.
+- **Access.** With `GREPOGRAM_MCP_TOKEN` set, a request needs that bearer token, and its `Host`
+  header must be on the allow list. Anyone who holds the token and can reach the server can call
+  every tool, the ones that change sources included. The HTTP access log is off.
+
+The sync service of the recipe talks to Telegram from the server, so Telegram sees the server's
+address. What reaches a remote model and Claude is the same as for a local install.
 
 ## Retention and deletion
 
