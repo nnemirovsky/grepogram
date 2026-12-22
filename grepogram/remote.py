@@ -223,21 +223,21 @@ def request(
         wait: float | None = None
         retryable = True
         try:
-            response = client.request(
+            with client.stream(
                 method,
                 url,
                 json=json,
                 content=content,
                 headers=headers,
                 timeout=httpx.Timeout(remaining, connect=min(remaining, CONNECT_TIMEOUT_S)),
-            )
+            ) as response:
+                if response.is_success:
+                    return _whole(response, host, deadline)
         except httpx.RequestError as exc:
             error = RemoteError(host, reason=type(exc).__name__)
             retryable = isinstance(exc, httpx.TransportError)
         else:
             status = response.status_code
-            if response.is_success:
-                return response
             if status in (401, 403):
                 raise RemoteAuthError(host, status, "the key was refused")
             if status == 429:
@@ -259,6 +259,23 @@ def request(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise error
+
+
+def _whole(response: httpx.Response, host: str, deadline: float) -> httpx.Response:
+    """``response`` with its body read, or :class:`RemoteError` when it still comes at ``deadline``.
+
+    httpx's timeout is for each read, so a body that trickles in would never run into it.
+    """
+    import httpx
+
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        if body and time.monotonic() >= deadline:
+            raise RemoteError(host, response.status_code, "the answer took too long")
+        body += chunk
+    # what iter_bytes decoded must not be decoded again
+    headers = [(k, v) for k, v in response.headers.multi_items() if k != "content-encoding"]
+    return httpx.Response(response.status_code, headers=headers, content=bytes(body))
 
 
 def post_json(client: httpx.Client, path: str, payload: object, *, budget: Budget) -> Any:

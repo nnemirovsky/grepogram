@@ -1,11 +1,12 @@
 """The HTTP layer of the remote models, over ``httpx.MockTransport``: nothing touches a network."""
 
 import email.utils
+import gzip
 import logging
 import subprocess
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 
 import httpx
@@ -261,6 +262,35 @@ def test_each_try_gets_only_what_is_left_of_the_budget(clock: Clock) -> None:
     with _client(server) as client:
         remote.post_json(client, "x", {}, budget=QUERY_BUDGET)
     assert [request.extensions["timeout"]["read"] for request in server.requests] == [5.0, 1.5]
+
+
+class Trickle(httpx.SyncByteStream):
+    """A body that keeps coming, a chunk a second, so no single read ever times out."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
+        self.sent = 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        for _ in range(60):
+            self.clock.now += 1.0
+            self.sent += 1
+            yield b" "
+
+
+def test_an_answer_that_trickles_in_is_cut_off_at_the_budget(clock: Clock) -> None:
+    body = Trickle(clock)
+    server = Server(httpx.Response(200, stream=body))
+    with pytest.raises(RemoteError, match="HTTP 200, the answer took too long"):
+        remote.post_json(_client(server), "embeddings", {}, budget=QUERY_BUDGET)
+    assert (len(server.requests), body.sent) == (1, QUERY_BUDGET.seconds)
+
+
+def test_a_compressed_answer_is_decoded_once() -> None:
+    packed = gzip.compress(b'{"data": []}')
+    server = Server(httpx.Response(200, content=packed, headers={"Content-Encoding": "gzip"}))
+    answer = remote.post_json(_client(server), "embeddings", {}, budget=QUERY_BUDGET)
+    assert answer == {"data": []}
 
 
 def test_a_call_that_spent_the_budget_is_not_retried(clock: Clock) -> None:
