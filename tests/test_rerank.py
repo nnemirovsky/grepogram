@@ -1,19 +1,26 @@
+import json
 import logging
 import sys
 import threading
 import types
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
+import httpx
 import pytest
 
-from grepogram import embed
+from grepogram import embed, remote
 from grepogram.embed import DEFAULT_MAX_SEQ_LENGTH, ModelUnavailable
 from grepogram.models import Config, ModelsCfg
+from grepogram.remote import RemoteError
 from grepogram.rerank import (
     BATCH_SIZE,
+    TEI_BATCH,
     BgeReranker,
     FakeReranker,
+    HttpFlavor,
+    HttpReranker,
     Reranker,
     as_scores,
     load_reranker,
@@ -416,3 +423,209 @@ def test_load_reranker_raises_when_the_import_fails(stubs: Install) -> None:
 
 def test_tmp_home_selects_the_fake(tmp_home: object) -> None:
     assert isinstance(load_reranker(Config()), FakeReranker)
+
+
+# --- HttpReranker ----------------------------------------------------------------------------
+
+KEY_ENV = "GREPOGRAM_TEST_KEY"
+KEY = "test-key-value"
+SECRET_TEXT = "встречаемся у банка в пять"
+FLAVORS: list[HttpFlavor] = ["cohere", "tei"]
+
+
+def remote_config(flavor: HttpFlavor, *, confirmed: bool = True) -> Config:
+    """A remote reranker, with the consent ``grepogram models remote --rerank`` would write."""
+    models = ModelsCfg(
+        rerank="rerank-test",
+        rerank_provider=flavor,
+        rerank_endpoint="https://api.example.com/v2",
+        rerank_api_key_env=KEY_ENV,
+    )
+    if confirmed:
+        consent = remote.fingerprint("rerank", flavor, models.rerank_endpoint, models.rerank)
+        models = replace(models, rerank_consent=consent)
+    return Config(models=models)
+
+
+@pytest.fixture
+def key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    monkeypatch.setenv(KEY_ENV, KEY)
+
+
+class Endpoint:
+    """Scores each text by its own number, best first; ``answer`` replaces that."""
+
+    def __init__(self, flavor: HttpFlavor, answer: object = None, raw: bytes | None = None) -> None:
+        self.flavor: HttpFlavor = flavor
+        self.answer = answer
+        self.raw = raw
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.raw is not None:
+            return httpx.Response(200, content=self.raw)
+        if self.answer is not None:
+            return httpx.Response(200, json=self.answer)
+        payload = json.loads(request.content)
+        cohere = self.flavor == "cohere"
+        texts = payload["documents" if cohere else "texts"]
+        field = "relevance_score" if cohere else "score"
+        rows = [{"index": i, field: int(text) / 100} for i, text in enumerate(texts)]
+        rows.sort(key=lambda row: -row[field])
+        return httpx.Response(200, json={"results": rows} if cohere else rows)
+
+    def reranker(self) -> HttpReranker:
+        return HttpReranker(
+            remote_config(self.flavor), self.flavor, transport=httpx.MockTransport(self)
+        )
+
+
+def answered(flavor: HttpFlavor, rows: object) -> object:
+    return {"results": rows} if flavor == "cohere" else rows
+
+
+def row(flavor: HttpFlavor, index: object, score: object = 0.5) -> dict[str, object]:
+    return {"index": index, "relevance_score" if flavor == "cohere" else "score": score}
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+def test_http_scores_come_back_in_input_order(flavor: HttpFlavor) -> None:
+    endpoint = Endpoint(flavor)
+    reranker = endpoint.reranker()
+    assert isinstance(reranker, Reranker)
+    assert reranker.name == "rerank-test"
+    assert reranker.score("q", ["10", "90", "50"]) == [0.1, 0.9, 0.5]
+    (request,) = endpoint.requests
+    assert str(request.url) == "https://api.example.com/v2/rerank"
+    assert request.headers["Authorization"] == f"Bearer {KEY}"
+
+
+@pytest.mark.usefixtures("key")
+def test_cohere_wire_format_is_one_request() -> None:
+    endpoint = Endpoint("cohere")
+    texts = [str(i) for i in range(40)]
+    assert endpoint.reranker().score("q", texts) == [i / 100 for i in range(40)]
+    (request,) = endpoint.requests
+    assert json.loads(request.content) == {
+        "model": "rerank-test",
+        "query": "q",
+        "documents": texts,
+        "top_n": 40,
+    }
+
+
+@pytest.mark.usefixtures("key")
+def test_tei_wire_format_is_chunked_to_the_server_limit() -> None:
+    endpoint = Endpoint("tei")
+    texts = [str(i) for i in range(40)]
+    assert endpoint.reranker().score("q", texts) == [i / 100 for i in range(40)]
+    assert TEI_BATCH == 32
+    assert [json.loads(r.content) for r in endpoint.requests] == [
+        {"query": "q", "texts": chunk, "raw_scores": False, "truncate": True}
+        for chunk in (texts[:32], texts[32:])
+    ]
+
+
+@pytest.mark.usefixtures("key")
+def test_tei_chunks_share_one_query_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [100.0]
+    budgets: list[remote.Budget] = []
+
+    def post_json(client: object, path: str, payload: Any, *, budget: remote.Budget) -> object:
+        budgets.append(budget)
+        clock[0] += 3.0
+        return [{"index": i, "score": 0.5} for i in range(len(payload["texts"]))]
+
+    monkeypatch.setattr(remote, "post_json", post_json)
+    monkeypatch.setattr("grepogram.rerank.time.monotonic", lambda: clock[0])
+    reranker = Endpoint("tei").reranker()
+    reranker.score("q", ["1"] * 40)
+    assert [(b.tries, b.seconds) for b in budgets] == [(2, 5.0), (2, 2.0)]
+    budgets.clear()
+    with pytest.raises(RemoteError, match="no time left"):
+        reranker.score("q", ["1"] * 70)
+    assert len(budgets) == 2
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+def test_http_empty_texts_make_no_request(flavor: HttpFlavor) -> None:
+    endpoint = Endpoint(flavor)
+    assert endpoint.reranker().score("q", []) == []
+    assert endpoint.requests == []
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+@pytest.mark.parametrize(
+    ("indexes", "reason"),
+    [
+        pytest.param([0], "1 scores for 2 texts", id="too-few"),
+        pytest.param([0, 1, 2], "3 scores for 2 texts", id="too-many"),
+        pytest.param([0, 0], "index", id="duplicate"),
+        pytest.param([0, None], "index", id="missing"),
+        pytest.param([0, 2], "index", id="out-of-range"),
+        pytest.param([0, -1], "index", id="negative"),
+        pytest.param([0, True], "index", id="boolean"),
+    ],
+)
+def test_http_refuses_a_wrong_count_or_index(
+    flavor: HttpFlavor, indexes: list[object], reason: str
+) -> None:
+    answer = answered(flavor, [row(flavor, index) for index in indexes])
+    with pytest.raises(RemoteError, match=reason) as info:
+        Endpoint(flavor, answer=answer).reranker().score("q", ["a", "b"])
+    assert info.value.host == "api.example.com"
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "1" + "0" * 400, "null", "true", '"x"'])
+def test_http_refuses_a_score_that_is_not_a_finite_number(flavor: HttpFlavor, value: str) -> None:
+    field = "relevance_score" if flavor == "cohere" else "score"
+    rows = f'[{{"index": 0, "{field}": {value}}}]'
+    raw = (f'{{"results": {rows}}}' if flavor == "cohere" else rows).encode()
+    with pytest.raises(RemoteError, match="not a finite number"):
+        Endpoint(flavor, raw=raw).reranker().score("q", ["a"])
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+@pytest.mark.parametrize("answer", [{"error": SECRET_TEXT}, SECRET_TEXT, [SECRET_TEXT]])
+def test_http_errors_quote_nothing_from_either_side(flavor: HttpFlavor, answer: object) -> None:
+    with pytest.raises(RemoteError) as info:
+        Endpoint(flavor, answer=answer).reranker().score(SECRET_TEXT, [SECRET_TEXT])
+    assert SECRET_TEXT not in str(info.value)
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+def test_load_reranker_builds_the_remote_one(flavor: HttpFlavor) -> None:
+    reranker = load_reranker(remote_config(flavor))
+    assert isinstance(reranker, HttpReranker)
+    assert reranker.name == "rerank-test"
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", FLAVORS)
+def test_load_reranker_refuses_an_unconfirmed_remote(flavor: HttpFlavor) -> None:
+    with pytest.raises(ModelUnavailable, match="grepogram models remote --rerank"):
+        load_reranker(remote_config(flavor, confirmed=False))
+
+
+@pytest.mark.usefixtures("key")
+def test_load_reranker_without_the_key_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(KEY_ENV)
+    with pytest.raises(ModelUnavailable, match=KEY_ENV):
+        load_reranker(remote_config("tei"))
+
+
+@pytest.mark.usefixtures("key")
+def test_load_reranker_does_not_fall_back_from_jev() -> None:
+    cfg = remote_config("cohere")
+    cfg = replace(cfg, models=replace(cfg.models, rerank_provider="jev"))
+    with pytest.raises(ModelUnavailable, match='"jev" reranker is not available'):
+        load_reranker(cfg)

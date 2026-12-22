@@ -161,6 +161,7 @@ embed_api_key_env = ""                 # name of the env var holding the key
 embed_auth = "bearer"                  # bearer | api-key
 embed_dim = 0                          # vector width; required for a remote embedder
 embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
+embed_batch = 32                       # texts per remote request; TEI takes 32 by default
 embed_consent = ""                     # written by `grepogram models remote`, never by hand
 query_provider = "same"                # same (the bulk embedder) | local (same model, on this machine)
 local_backend = "torch"                # torch | onnx  (onnx: CPU-optimised, int8 when the file is)
@@ -183,20 +184,25 @@ Validation, in `config.from_dict`:
   `*.ts.net` name, `100.64.0.0/10` (Tailscale), or an RFC 1918 address. Every other host needs
   `https://` and an `api_key_env`;
 - `embed_dim > 0` for a remote embedder;
+- `embed_batch > 0` (not part of the consent fingerprint);
 - `sync_embedder = "query"` needs `query_provider = "local"`. A missing `onnx` extra is
   not a config error: the model is `ModelUnavailable` naming it.
 
 ### Wire formats
 
 - **OpenAI embeddings**: `POST {endpoint}/embeddings` `{"model", "input": [..], "dimensions"?}`
-  → `data[i].embedding`, ordered by `data[i].index`. One request per `embed` call: the
-  embedding pass already bounds a call at `EMBED_BATCH` (256), so a failed request loses no
-  paid sub-batch. Vectors are normalised locally like `BgeM3Embedder`'s; a width other than
-  `embed_dim` is a `RemoteError`.
+  → `data[i].embedding`, ordered by `data[i].index`. An `embed` call is split into requests of
+  at most `embed_batch` inputs (default 32, TEI's `--max-client-batch-size`), each with its own
+  retry budget; one that fails fails the call, so the slice of `EMBED_BATCH` (256) it belongs to
+  is not written and earlier slices stay. The `--reembed` probe is one request of that size.
+  Vectors are normalised locally like `BgeM3Embedder`'s; a width other than `embed_dim` is a
+  `RemoteError`.
 - **Cohere rerank**: `POST {endpoint}/rerank` `{"model", "query", "documents", "top_n":
   len(documents)}` → `results[{index, relevance_score}]`.
 - **TEI rerank**: `POST {endpoint}/rerank` `{"query", "texts", "raw_scores": false, "truncate":
-  true}` → `[{index, score}]`.
+  true}` → `[{index, score}]`, in requests of at most 32 texts (TEI's limit; each pair is scored
+  on its own, so the scores share one scale), all within one query-time budget. A Cohere-style
+  endpoint gets one request.
 - **Jev**: one call per search with one yes/no relevance question per candidate; the
   yes-probability (`answers.<id>.noul`) is the score. Two endpoint styles, picked by the
   endpoint host: TypeSafe (`https://api.typesafe.ai/v1/systemone`) and Cloudflare Workers AI
@@ -423,14 +429,19 @@ Validation, in `config.from_dict`:
 - Modify: `grepogram/rerank.py`
 - Modify: `tests/test_rerank.py`, `tests/test_search_hybrid.py`
 
-- [ ] `HttpReranker(cfg, flavor, transport=None)` for `cohere` (`top_n = len(texts)`) and
-  `tei` (`truncate: true`): one call per `score`, scores back in input order, a count or index
-  mismatch → `RemoteError`
-- [ ] `load_reranker` dispatches on `rerank_provider`; unconfirmed → `ModelUnavailable`
-- [ ] write tests for both wire formats: reordering, mismatch, unconfirmed
-- [ ] write a search test: a remote reranker's scores feed `_with_reaction_bonus` like the local
-  one's
-- [ ] run tests - must pass before next task
+- [x] `HttpReranker(cfg, flavor, transport=None)` for `cohere` (`top_n = len(texts)`, one
+  request) and `tei` (`truncate: true`, one request per `TEI_BATCH` = 32 texts, one query-time
+  budget over all of them): scores back in input order, a count, index or score mismatch →
+  `RemoteError`, no texts → no request
+- [x] `load_reranker` dispatches on `rerank_provider`; unconfirmed → `ModelUnavailable`; `jev`
+  is `ModelUnavailable` until Task 8
+- [x] write tests for both wire formats: reordering, mismatch, unconfirmed
+- [x] write a search test: a remote reranker's scores feed `_with_reaction_bonus` like the local
+  one's, and probabilities closer than `SCORE_SPAN_EPSILON` are left as they are
+- [x] ➕ per-request batch limit of the remote embedder: `[models] embed_batch` (default 32,
+  positive), `OpenAIEmbedder.embed` splits a call by it, the `--reembed` probe uses it
+  (`grepogram/models.py`, `config.py`, `embed.py`, `index.py`, `README.md`)
+- [x] run tests - must pass before next task
 
 ### Task 8: Jev reranker (TypeSafe and Cloudflare)
 

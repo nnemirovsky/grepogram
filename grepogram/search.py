@@ -718,8 +718,8 @@ def _rerank(
 def _with_reaction_bonus(cfg: Config, candidates: list[_Candidate]) -> list[_Candidate]:
     """The reranked candidates on a normalised scale, each raised by what its unit was reacted to.
 
-    The cross-encoder's own scores are raw logits spanning several units
-    (:func:`grepogram.rerank.as_scores` passes ``predict`` through unchanged), so no fixed
+    A reranker's scores come on its own scale (:func:`grepogram.rerank.as_scores` passes
+    ``predict`` through unchanged, a remote one answers what its endpoint does), so no fixed
     weight means the same thing twice. They are therefore min-max normalised across this
     candidate set to ``[0, 1]`` first, and the bonus — ``reaction_weight`` times
     :func:`_reaction_share` — is added on that scale, where ``reaction_weight = 0.05`` buys at

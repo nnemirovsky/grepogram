@@ -4,10 +4,11 @@ import sqlite3
 from pathlib import Path
 from typing import Any, NoReturn
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
-from grepogram import cli, db, embed, filters, index, search, units
+from grepogram import cli, db, embed, filters, index, remote, search, units
 from grepogram import rerank as reranking
 from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
 from grepogram.index import EmbeddingSpaceMismatch
@@ -17,6 +18,7 @@ from grepogram.models import (
     Filters,
     Hit,
     MessageRow,
+    ModelsCfg,
     SearchCfg,
     SearchResult,
     UnitRow,
@@ -760,7 +762,7 @@ def _markers(hits: list[Hit]) -> list[str]:
 
 
 def _bonus_search(
-    conn: sqlite3.Connection, cfg: Config, reranker: MarkerReranker, k: int = 40
+    conn: sqlite3.Connection, cfg: Config, reranker: reranking.Reranker, k: int = 40
 ) -> SearchResult:
     return search.search(conn, cfg, "DNI turno", ONLY_BONUS, k, mode="lexical", reranker=reranker)
 
@@ -956,3 +958,58 @@ def test_the_cli_search_answers_over_a_failing_endpoint(
         "dense search unavailable",
         "reranking unavailable",
     ]
+
+
+def _remote_marker(
+    monkeypatch: pytest.MonkeyPatch, flavor: reranking.HttpFlavor, scores: dict[str, float]
+) -> reranking.HttpReranker:
+    """A remote reranker whose endpoint scores a text by the marker word it carries."""
+    cohere = flavor == "cohere"
+    field = "relevance_score" if cohere else "score"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        texts = payload["documents" if cohere else "texts"]
+        rows = [
+            {"index": i, field: next(v for word, v in scores.items() if word in text)}
+            for i, text in enumerate(texts)
+        ]
+        rows.reverse()
+        return httpx.Response(200, json={"results": rows} if cohere else rows)
+
+    models = ModelsCfg(rerank_provider=flavor, rerank_endpoint="http://rerank:8080")
+    consent = remote.fingerprint("rerank", flavor, models.rerank_endpoint, models.rerank)
+    cfg = Config(models=dataclasses.replace(models, rerank_consent=consent))
+    return reranking.HttpReranker(cfg, flavor, transport=httpx.MockTransport(answer))
+
+
+@pytest.mark.parametrize("flavor", ["cohere", "tei"])
+def test_remote_scores_feed_the_reaction_bonus_like_local_ones(
+    conn: sqlite3.Connection,
+    bonus_chat: ChatRow,
+    monkeypatch: pytest.MonkeyPatch,
+    flavor: reranking.HttpFlavor,
+) -> None:
+    scores = NEAR_TIED["fraction"]
+    _react(conn, bravo=20)
+    local = _bonus_search(conn, _weighted(0.05), MarkerReranker(scores))
+    far = _bonus_search(conn, _weighted(0.05), _remote_marker(monkeypatch, flavor, scores))
+    assert far.warnings == []
+    assert _markers(far.hits) == _markers(local.hits) == ["bravo", "alfa", "charlie", "delta"]
+    assert [h.score for h in far.hits] == [h.score for h in local.hits]
+
+
+def test_remote_probabilities_closer_than_the_spread_guard_are_left_alone(
+    conn: sqlite3.Connection, bonus_chat: ChatRow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sigmoid scores irrelevant texts in a band near zero: below the guard reactions must
+    not re-order it, above it the band is normalised like any other."""
+    _react(conn, delta=50)
+    tied = {"alfa": 4e-7, "bravo": 3e-7, "charlie": 2e-7, "delta": 1e-7}
+    result = _bonus_search(conn, _weighted(0.05), _remote_marker(monkeypatch, "tei", tied))
+    assert _markers(result.hits) == ["alfa", "bravo", "charlie", "delta"]
+    assert [h.score for h in result.hits] == [4e-7, 3e-7, 2e-7, 1e-7]
+    apart = {word: score * 100 for word, score in tied.items()}
+    spread = _bonus_search(conn, _weighted(0.05), _remote_marker(monkeypatch, "tei", apart))
+    assert spread.hits[0].score == pytest.approx(1.0, abs=0.05)
+    assert _markers(spread.hits) == ["alfa", "bravo", "charlie", "delta"]

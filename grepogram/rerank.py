@@ -13,16 +13,23 @@ network for the first download, a broken cache — becomes :class:`ModelUnavaila
 skip the rerank step with a warning instead of crashing; nothing here touches torch at import
 time.
 
+:class:`HttpReranker` asks a ``/rerank`` endpoint instead: a Cohere-style one (Cohere, Jina,
+Infinity) or TEI's own, once :mod:`grepogram.remote` says it is confirmed.
+
 :class:`FakeReranker` is what ``GREPOGRAM_FAKE_MODELS=1`` selects for tests and CI: the share
 of the query's stems found in each text, through the same lexicon as :class:`FakeEmbedder`, so
 the fake stack agrees with itself about ``ВНЖ`` and ``residence permit``.
 """
 
 import logging
+import math
 import threading
+import time
+import weakref
 from collections.abc import Hashable, Mapping
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from grepogram import remote
 from grepogram.embed import (
     AUTO_DEVICE,
     DEFAULT_MAX_SEQ_LENGTH,
@@ -34,10 +41,15 @@ from grepogram.embed import (
 )
 from grepogram.models import Config
 
+if TYPE_CHECKING:
+    import httpx
+
 log = logging.getLogger(__name__)
 
 FAKE_NAME = "fake"
 BATCH_SIZE = 32
+TEI_BATCH = 32
+"""Most texts in one TEI request, its default ``--max-client-batch-size``."""
 
 
 @runtime_checkable
@@ -143,13 +155,108 @@ class BgeReranker:
         return scores
 
 
+type HttpFlavor = Literal["cohere", "tei"]
+
+
+class HttpReranker:
+    """A remote ``/rerank`` endpoint, Cohere-style or TEI's.
+
+    Raises :class:`ModelUnavailable` for an endpoint that is not confirmed as configured now or
+    an API key variable that is not set; :meth:`score` raises
+    :class:`~grepogram.remote.RemoteError`. A Cohere-style endpoint gets one request. TEI caps the
+    texts of a request, so it gets one per :data:`TEI_BATCH`: its cross-encoder scores each pair
+    on its own, so the scores of different requests share one scale. All of them together get the
+    time of one query-time budget, since a search is waiting.
+    """
+
+    def __init__(
+        self, cfg: Config, flavor: HttpFlavor, transport: "httpx.BaseTransport | None" = None
+    ) -> None:
+        models = cfg.models
+        if not remote.confirmed(cfg, "rerank"):
+            raise ModelUnavailable(
+                "the remote reranker is not confirmed for this provider, endpoint and model; "
+                "run `grepogram models remote --rerank`"
+            )
+        self.name = models.rerank
+        self._flavor: HttpFlavor = flavor
+        self._client = remote.client(
+            models.rerank_endpoint, models.rerank_api_key_env, models.rerank_auth, transport
+        )
+        # closed once nothing holds the reranker, so never under a call still using it
+        weakref.finalize(self, self._client.close)
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        if not texts:
+            return []
+        if self._flavor == "cohere":
+            payload = {
+                "model": self.name,
+                "query": query,
+                "documents": texts,
+                "top_n": len(texts),
+            }
+            answer = remote.post_json(self._client, "rerank", payload, budget=remote.QUERY_BUDGET)
+            results = answer.get("results") if isinstance(answer, dict) else None
+            return self._scores(results, "relevance_score", len(texts))
+        deadline = time.monotonic() + remote.QUERY_BUDGET.seconds
+        scores: list[float] = []
+        for start in range(0, len(texts), TEI_BATCH):
+            chunk = texts[start : start + TEI_BATCH]
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise self._failed("no time left in the query budget")
+            answer = remote.post_json(
+                self._client,
+                "rerank",
+                {"query": query, "texts": chunk, "raw_scores": False, "truncate": True},
+                budget=remote.Budget(tries=remote.QUERY_BUDGET.tries, seconds=left),
+            )
+            scores += self._scores(answer, "score", len(chunk))
+        return scores
+
+    def _scores(self, results: object, field: str, count: int) -> list[float]:
+        """The scores of ``results`` in the order of the texts, by their ``index``."""
+        if not isinstance(results, list):
+            raise self._failed("the answer holds no list of scores")
+        if len(results) != count:
+            raise self._failed(f"{len(results)} scores for {count} texts")
+        scores: dict[int, float] = {}
+        for item in results:
+            index = item.get("index") if isinstance(item, dict) else None
+            if type(index) is not int or not 0 <= index < count or index in scores:
+                raise self._failed("a score's index is missing, repeated or out of range")
+            value = item.get(field)
+            try:
+                score = float(value) if type(value) in (int, float) else math.nan
+            except OverflowError:
+                score = math.inf
+            if not math.isfinite(score):
+                raise self._failed("a score is missing or not a finite number")
+            scores[index] = score
+        return [scores[index] for index in range(count)]
+
+    def _failed(self, reason: str) -> remote.RemoteError:
+        """``reason`` is written here and holds counts only, never anything the server sent."""
+        return remote.RemoteError(self._client.base_url.host, reason=reason)
+
+
 def load_reranker(cfg: Config) -> Reranker:
     """The configured reranker, or the fake when ``GREPOGRAM_FAKE_MODELS`` is set.
 
-    Raises :class:`ModelUnavailable` when the real model cannot be imported or loaded.
+    ``models.rerank_provider`` picks the local model or the remote endpoint. Raises
+    :class:`ModelUnavailable` when the model cannot be imported, loaded or used as configured.
     """
     if fake_models_enabled():
         return FakeReranker()
+    provider = cfg.models.rerank_provider
+    if provider == "cohere" or provider == "tei":
+        return HttpReranker(cfg, provider)
+    if provider == "jev":
+        raise ModelUnavailable(
+            'the "jev" reranker is not available in this version; set models.rerank_provider to '
+            '"local", "cohere" or "tei"'
+        )
     return BgeReranker(cfg.models.rerank, cfg.models.device, cfg.models.max_seq_length)
 
 
