@@ -1,4 +1,5 @@
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ from grepogram import (
     units,
 )
 from grepogram.config import TEMPLATE
-from grepogram.embed import ModelUnavailable
+from grepogram.embed import FakeEmbedder, ModelUnavailable
 from grepogram.models import (
     DEFAULT_ACCOUNT,
     AccountRow,
@@ -52,8 +53,10 @@ from grepogram.models import (
     UnitRow,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteAuthError, RemoteError, RemoteQuotaError
 from tests.conftest import file_mode
 from tests.fakes import (
+    FailingEmbedder,
     FakeClient,
     FakeWorld,
     make_channel,
@@ -3085,3 +3088,110 @@ def test_models_remote_names_what_the_embedder_is_sent(
     assert result.exit_code == cli.CONFIRM_EXIT, result.output
     assert ("every search query" in result.stdout) is queries
     assert sync_line in result.stdout
+
+
+# --- a failing remote embedder ----------------------------------------------------------------
+
+
+def _loaded_home(*, embedded: bool = False) -> int:
+    """The fixture chats in the throwaway home, embedded when asked; how many units they cut."""
+    conn = db.connect(Paths.from_env())
+    try:
+        db.migrate(conn)
+        chat_ru.load(conn)
+        if embedded:
+            index.ensure_embedding_space(conn, FakeEmbedder())
+            index.embed_dirty_units(conn, FakeEmbedder())
+        return db.unit_totals(conn)[0]
+    finally:
+        conn.close()
+
+
+def _dense_state() -> tuple[int, int, int]:
+    """Stored vectors, units waiting for one, and the width of the table."""
+    conn = db.connect(Paths.from_env())
+    try:
+        vectors = conn.execute(f"SELECT count(*) FROM {db.VEC_TABLE}").fetchone()[0]
+        return int(vectors), db.count_dirty_units(conn), db.vec_dim(conn) or 0
+    finally:
+        conn.close()
+
+
+def _failing(monkeypatch: pytest.MonkeyPatch, embedder: FailingEmbedder) -> FailingEmbedder:
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: embedder)
+    monkeypatch.setattr(
+        index, "embed_dirty_units", functools.partial(index.embed_dirty_units, batch=1)
+    )
+    return embedder
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RemoteAuthError("api.example.com", 401, "the key was refused"),
+        RemoteError("api.example.com", reason="ConnectError"),
+    ],
+)
+def test_reembed_against_a_dead_endpoint_keeps_the_stored_vectors(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, error: RemoteError
+) -> None:
+    total = _loaded_home(embedded=True)
+    before = _dense_state()
+    embedder = _failing(monkeypatch, FailingEmbedder(error=error))
+
+    result = runner.invoke(cli.app, ["embed", "--reembed"])
+
+    assert result.exit_code == 1, result.output
+    assert f"nothing was changed, the stored vectors are kept: {error}" in result.stderr
+    assert f"hint: {error.hint}" in result.stderr
+    assert embedder.requests == [total]  # one request, as large as a slice would be
+    assert _dense_state() == before
+
+
+def test_embed_reports_how_far_it_got_and_the_next_run_finishes(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    total = _loaded_home()
+    quota = RemoteQuotaError("api.example.com", 429, "rate or quota limit")
+    with monkeypatch.context() as patch:
+        _failing(patch, FailingEmbedder(2, quota))
+        result = runner.invoke(cli.app, ["embed"])
+
+    assert result.exit_code == 1, result.output
+    assert f"error: embedded 2 units, {total - 2} remain: {quota}" in result.stderr
+    assert f"hint: {quota.hint}; `grepogram embed` carries on from here" in result.stderr
+    assert _dense_state()[1] == total - 2
+
+    result = runner.invoke(cli.app, ["embed"])
+    assert result.exit_code == 0, result.output
+    assert f"embedded {total - 2} units" in result.stdout
+
+
+def test_a_reembed_that_fails_after_the_probe_counts_from_the_reset(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    total = _loaded_home(embedded=True)
+    _failing(monkeypatch, FailingEmbedder(2))
+
+    result = runner.invoke(cli.app, ["embed", "--reembed"])
+
+    assert result.exit_code == 1, result.output
+    assert f"embedded 1 units, {total - 1} remain: api.example.com: HTTP 503" in result.stderr
+    assert _dense_state()[:2] == (1, total - 1)
+
+
+def test_import_survives_a_failing_endpoint(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing(monkeypatch, FailingEmbedder())
+
+    result = runner.invoke(cli.app, ["import", str(EXPORT)])
+
+    assert result.exit_code == 0, result.output
+    assert "warning: embedding stopped: api.example.com: HTTP 503; check" in result.stderr
+    assert "next: grepogram embed" in result.stdout
+    conn = db.connect(Paths.from_env())
+    try:
+        assert db.count_dirty_units(conn) == db.unit_totals(conn)[0] > 0
+    finally:
+        conn.close()

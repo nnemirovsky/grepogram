@@ -97,6 +97,9 @@ class RemoteError(Exception):
     """A call to a remote model failed. It carries the endpoint's host, the HTTP status when
     there was one, and a reason written here: never anything from a request or a response."""
 
+    hint = "check the endpoint (`grepogram models status`) and try again"
+    """What the user can do about it."""
+
     def __init__(self, host: str, status: int | None = None, reason: str = "") -> None:
         self.host = host
         self.status = status
@@ -109,9 +112,18 @@ class RemoteError(Exception):
 class RemoteAuthError(RemoteError):
     """The endpoint refused the key (401 or 403); every further call would fail the same way."""
 
+    hint = "check the key in the environment variable the model's api_key_env setting names"
+
 
 class RemoteQuotaError(RemoteError):
     """The endpoint kept answering 429 for as long as the budget allowed."""
+
+    hint = "wait for the endpoint's rate limit to reset or raise its quota"
+
+
+def explain(exc: RemoteError) -> str:
+    """The failure and what to do about it, for a warning."""
+    return f"{exc}; {exc.hint}"
 
 
 @dataclass(frozen=True, slots=True)

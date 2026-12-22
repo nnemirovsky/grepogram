@@ -22,8 +22,10 @@ from grepogram.models import (
     UnitRow,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteAuthError, RemoteError, RemoteQuotaError
 from grepogram.rerank import FakeReranker
 from grepogram.search import DenseUnavailable, Match
+from tests.fakes import FailingEmbedder, RefusingReranker
 from tests.fixtures import chat_ru
 
 ARG = chat_ru.ARG_ID
@@ -895,3 +897,62 @@ def test_a_query_embedder_that_passes_parity_answers_dense_search(
 ) -> None:
     query = embed.QueryEmbedder(FakeEmbedder(), ("x",), 512)
     assert search.dense_units(conn, CFG, "Recoleta", ALL, 5, query)
+
+
+# --- remote failures --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RemoteError("api.example.com", 503),
+        RemoteError("api.example.com", reason="ReadTimeout"),
+        RemoteAuthError("api.example.com", 401, "the key was refused"),
+        RemoteQuotaError("api.example.com", 429, "rate or quota limit"),
+    ],
+)
+def test_a_failing_query_embedding_leaves_lexical_hits_and_a_warning(
+    conn: sqlite3.Connection,
+    loaded: chat_ru.Loaded,
+    embedded: CountingEmbedder,
+    error: RemoteError,
+) -> None:
+    result = search.search(
+        conn, CFG, "Recoleta", ALL, embedder=FailingEmbedder(error=error), rerank=False
+    )
+
+    assert result.hits
+    assert result.warnings == [f"dense search unavailable: {error}; {error.hint}"]
+
+
+def test_a_failing_reranker_keeps_the_fused_order_and_warns(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, embedded: CountingEmbedder
+) -> None:
+    plain = search.search(conn, CFG, "Recoleta", ALL, embedder=embedded, rerank=False)
+    result = search.search(
+        conn, CFG, "Recoleta", ALL, embedder=embedded, reranker=RefusingReranker()
+    )
+
+    assert _keys(result.hits) == _keys(plain.hits)
+    assert [hit.score for hit in result.hits] == [hit.score for hit in plain.hits]
+    assert result.warnings == [
+        "reranking unavailable: rerank.example.com: HTTP 500; "
+        "check the endpoint (`grepogram models status`) and try again"
+    ]
+
+
+def test_the_cli_search_answers_over_a_failing_endpoint(
+    embedded_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+    monkeypatch.setattr(reranking, "load_reranker", lambda cfg: RefusingReranker())
+
+    result = CliRunner().invoke(cli.app, ["search", "--json", "--", "Recoleta"])
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert document["hits"]
+    assert [warning.split(":")[0] for warning in document["warnings"]] == [
+        "dense search unavailable",
+        "reranking unavailable",
+    ]

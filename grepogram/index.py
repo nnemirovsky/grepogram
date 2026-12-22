@@ -53,6 +53,8 @@ from grepogram.units import UnitDelta, extracted_line
 log = logging.getLogger(__name__)
 
 EMBED_BATCH = 256
+_PROBE_TEXT = "grepogram"
+"""What a re-embed sends before it drops anything: no text of the user's."""
 KNN_OVERFETCH = 4
 _MSG_INSERT = "INSERT INTO msg_fts(rowid, raw, stemmed, chat_id, date) VALUES (?, ?, ?, ?, ?)"
 _UNIT_INSERT = (
@@ -358,6 +360,11 @@ def ensure_embedding_space(
     vectors, flags every unit dirty and records the new space; ``reembed`` does the same for a
     matching space, which is how a deliberate full re-embed begins and which forgets every
     parity result. A query embedder writes nothing before :func:`check_query_parity` passes.
+
+    A re-embed asks the embedder first and drops nothing unless it answers, so a refused key or a
+    dead endpoint (:class:`~grepogram.remote.RemoteError`) leaves the stored vectors alone. The
+    request is as many short texts as one slice of the pass, which an endpoint with a lower limit
+    on inputs per request refuses too.
     """
     check_query_parity(conn, embedder)
     try:
@@ -365,6 +372,9 @@ def ensure_embedding_space(
     except EmbeddingSpaceMismatch:
         if not reembed:
             raise
+    if reembed:
+        units, _ = db.unit_totals(conn)
+        embedder.embed([_PROBE_TEXT] * max(1, min(units, EMBED_BATCH)))
     with db.transaction(conn):
         if reembed:
             db.ensure_vec_table(conn, embedder.dim, drop=True)
@@ -391,7 +401,8 @@ def embed_dirty_units(
     is not stored: it has no cosine distance and would hold a KNN slot with a ``NULL`` one; the
     unit still counts as embedded. Stops between slices once ``budget`` expires, leaving the
     rest flagged for the next run. Raises :class:`EmbeddingSpaceMismatch` when the stored
-    vectors belong to another model.
+    vectors belong to another model, and :class:`~grepogram.remote.RemoteError` when a remote
+    embedder fails: the slices already written stay, and the rest stays flagged.
     """
     if batch <= 0:
         raise ValueError(f"batch must be positive, got {batch}")

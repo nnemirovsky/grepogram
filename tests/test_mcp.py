@@ -47,14 +47,17 @@ from grepogram.models import (
     TelegramCfg,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteAuthError, RemoteError
 from grepogram.rerank import FakeReranker
 from grepogram.search import UnknownMessage
 from grepogram.sources import AmbiguousTarget
 from grepogram.sync import SyncInProgress, SyncLock
 from grepogram.tg import AuthRequired, SessionError, SessionMissing
 from tests.fakes import (
+    FailingEmbedder,
     FakeClient,
     FakeWorld,
+    RefusingReranker,
     make_channel,
     make_dialog,
     make_folder,
@@ -2450,3 +2453,63 @@ def test_state_gives_each_side_its_own_embedder(
 
     saved(query_provider="local", local_backend="onnx", sync_embedder="query")
     assert state.embedder() is query
+
+
+# --- a failing remote embedder ----------------------------------------------------------------
+
+
+def _vectors(conn: sqlite3.Connection) -> None:
+    index.ensure_embedding_space(conn, FakeEmbedder())
+    index.embed_dirty_units(conn, FakeEmbedder())
+
+
+async def test_search_over_a_failing_endpoint_returns_hits_and_a_warning(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _vectors(conn)
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+    monkeypatch.setattr(reranking, "load_reranker", lambda cfg: RefusingReranker())
+
+    result = await tools.search("DNI")
+
+    assert "error" not in result and result["hits"]
+    assert [warning.split(":")[0] for warning in result["warnings"]] == [
+        "dense search unavailable",
+        "reranking unavailable",
+    ]
+
+
+async def test_an_auto_sync_whose_embedding_fails_still_answers(
+    stale: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _vectors(conn)
+    db.reset_embedded(conn)
+    pending = db.count_dirty_units(conn)
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+
+    result = await tools.search("DNI", rerank=False)
+
+    assert result["hits"] and result["synced"] is True
+    assert result["warnings"][0].startswith("auto-sync: embedding stopped: api.example.com")
+    assert result["warnings"][-1].startswith("dense search unavailable: api.example.com")
+    assert db.count_dirty_units(conn) >= pending
+    assert not conn.in_transaction
+
+
+async def test_the_sync_tool_reports_a_failing_endpoint_as_a_warning(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+
+    result = await tools.sync()
+
+    assert "error" not in result
+    assert any(w.startswith("embedding stopped: api.example.com") for w in result["warnings"])
+    assert db.count_dirty_units(conn) > 0
+
+
+def test_a_remote_error_that_reaches_a_tool_is_a_result_with_a_hint() -> None:
+    error = RemoteAuthError("api.example.com", 401, "the key was refused")
+
+    assert RemoteError in tools.TOOL_ERRORS and RemoteError in tools.AUTO_SYNC_ERRORS
+    assert tools.tool_failure("search", error) == {"error": str(error), "hint": error.hint}

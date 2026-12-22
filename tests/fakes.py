@@ -21,10 +21,43 @@ from telethon.tl.types import chatlists as tl_chatlists
 from telethon.tl.types import contacts as tl_contacts
 from telethon.tl.types import messages as tl_messages
 
+from grepogram.embed import FakeEmbedder
 from grepogram.models import DEFAULT_ACCOUNT
+from grepogram.remote import RemoteError
+from grepogram.rerank import FakeReranker
 from tests.fixtures import tl
 
 FAR_FUTURE = dt.datetime(2100, 1, 1, tzinfo=dt.UTC)
+
+
+class FailingEmbedder(FakeEmbedder):
+    """A remote embedder whose endpoint stops answering after ``answers`` requests."""
+
+    def __init__(self, answers: int = 0, error: RemoteError | None = None) -> None:
+        super().__init__()
+        self.answers = answers
+        self.error = RemoteError("api.example.com", 503) if error is None else error
+        self.requests: list[int] = []
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self._request(len(texts))
+        return super().embed(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        self._request(1)
+        return super().embed_query(text)
+
+    def _request(self, count: int) -> None:
+        self.requests.append(count)
+        if len(self.requests) > self.answers:
+            raise self.error
+
+
+class RefusingReranker(FakeReranker):
+    """A remote reranker whose endpoint refuses every request."""
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        raise RemoteError("rerank.example.com", 500)
 
 
 def make_user(

@@ -104,7 +104,7 @@ from grepogram.models import (
     SyncReport,
 )
 from grepogram.paths import Paths
-from grepogram.remote import RemoteKind
+from grepogram.remote import RemoteError, RemoteKind
 from grepogram.search import UnknownMessage
 
 HELP = "Local hybrid search over opt-in Telegram chats, exposed to Claude Code through MCP."
@@ -866,7 +866,8 @@ def _embed_imported(conn: sqlite3.Connection, embedder: Embedder | None) -> int 
     """Embed the units the import just cut; ``None`` when no model was there to do it.
 
     The import is offline and the messages are searchable lexically the moment they are indexed,
-    so a missing model is a warning and never a failure — `grepogram embed` finishes the job.
+    so a missing model or a failing endpoint is a warning and never a failure — `grepogram embed`
+    finishes the job.
     """
     if embedder is None:
         return None
@@ -875,6 +876,9 @@ def _embed_imported(conn: sqlite3.Connection, embedder: Embedder | None) -> int 
         return index.embed_dirty_units(conn, embedder)
     except index.EmbeddingSpaceMismatch as exc:
         typer.echo(f"warning: dense index not updated: {exc}", err=True)
+        return None
+    except RemoteError as exc:
+        typer.echo(f"warning: embedding stopped: {remote.explain(exc)}", err=True)
         return None
 
 
@@ -927,8 +931,13 @@ def embed_cmd(
             fail(f"cannot load the embedding model: {exc}")
         try:
             with sync.SyncLock(paths):
-                index.ensure_embedding_space(conn, embedder, reembed=reembed)
-                count = index.embed_dirty_units(conn, embedder)
+                pending: int | None = None
+                try:
+                    index.ensure_embedding_space(conn, embedder, reembed=reembed)
+                    pending = db.count_dirty_units(conn)
+                    count = index.embed_dirty_units(conn, embedder)
+                except RemoteError as exc:
+                    _fail_embedding(conn, exc, pending)
         except (sync.SyncInProgress, index.EmbeddingSpaceMismatch) as exc:
             fail(str(exc))
     finally:
@@ -938,6 +947,18 @@ def embed_cmd(
         typer.echo(f"embedded {count} units {space}")
     else:
         typer.echo(f"dense index is up to date {space}")
+
+
+def _fail_embedding(conn: sqlite3.Connection, exc: RemoteError, pending: int | None) -> NoReturn:
+    """Exit for an embedding pass a remote embedder ended; ``pending`` is what waited when it
+    started, ``None`` when the failure came first and nothing was changed."""
+    if pending is None:
+        fail(f"nothing was changed, the stored vectors are kept: {exc}", hint=exc.hint)
+    remaining = db.count_dirty_units(conn)
+    fail(
+        f"embedded {pending - remaining} units, {remaining} remain: {exc}",
+        hint=f"{exc.hint}; `grepogram embed` carries on from here",
+    )
 
 
 @app.command("search")

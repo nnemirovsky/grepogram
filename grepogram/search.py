@@ -53,7 +53,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import get_args
 
-from grepogram import db, embed, index, links, units
+from grepogram import db, embed, index, links, remote, units
 from grepogram import rerank as reranking
 from grepogram.embed import Embedder, ModelUnavailable
 from grepogram.filters import account_chats
@@ -69,6 +69,7 @@ from grepogram.models import (
     SearchResult,
     UnitRow,
 )
+from grepogram.remote import RemoteError
 from grepogram.rerank import Reranker
 from grepogram.stem import FtsOp, fts_query, stem_token, tokenize
 from grepogram.units import chronological, message_body, render_line, window_topic
@@ -244,10 +245,10 @@ def dense_units(
 
     Without an ``embedder`` one is loaded through ``load_embedder`` (default
     :func:`grepogram.embed.load_query_embedder`), which is not called while ``unit_vec`` is
-    missing or
-    empty — nothing to search, no point loading a model. Raises :class:`DenseUnavailable` in
-    that case, when the model cannot load, and when the stored vectors come from another model
-    or width than the embedder, or a local query embedder fails the parity check.
+    missing or empty — nothing to search, no point loading a model. Raises
+    :class:`DenseUnavailable` in that case, when the model cannot load or its endpoint fails,
+    and when the stored vectors come from another model or width than the embedder, or a local
+    query embedder fails the parity check.
     """
     if not db.has_vectors(conn):
         raise DenseUnavailable(NO_VECTORS)
@@ -266,6 +267,8 @@ def dense_units(
         )
     except EmbeddingSpaceMismatch as exc:
         raise DenseUnavailable(str(exc)) from exc
+    except RemoteError as exc:
+        raise DenseUnavailable(remote.explain(exc)) from exc
     return [Match(unit_id, 1.0 - distance) for unit_id, distance in found if distance < 1.0]
 
 
@@ -693,6 +696,9 @@ def _rerank(
         scores = reranker.score(query, [candidate.unit.text for candidate in candidates])
     except ModelUnavailable as exc:
         warnings.append(f"reranking unavailable: {exc}")
+        return candidates, False
+    except RemoteError as exc:
+        warnings.append(f"reranking unavailable: {remote.explain(exc)}")
         return candidates, False
     if len(scores) != len(candidates):
         # not redundant with the model's own check: any Reranker may answer the wrong number of

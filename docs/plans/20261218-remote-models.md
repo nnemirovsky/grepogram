@@ -397,21 +397,25 @@ Validation, in `config.from_dict`:
 - Modify: `grepogram/search.py`
 - Modify: `grepogram/sync.py`
 - Modify: `grepogram/cli.py`
-- Modify: `grepogram/mcp.py`
+- Modify: `grepogram/mcp.py`, `grepogram/index.py`, `grepogram/remote.py`
 - Modify: `tests/test_search_hybrid.py`, `tests/test_sync.py`, `tests/test_cli.py`,
-  `tests/test_mcp.py`
+  `tests/test_mcp.py`, `tests/fakes.py`
 
-- [ ] `search.dense_units`: `RemoteError` from `embed_query` → `DenseUnavailable`;
+- [x] `search.dense_units`: `RemoteError` from `embed_query` → `DenseUnavailable`;
   `search._rerank`: `RemoteError` → fused order plus a warning
-- [ ] `sync._embed_after_sync` (covers CLI `sync`, MCP `sync`, `_auto_sync`, research runs),
+- [x] `sync._embed_after_sync` (covers CLI `sync`, MCP `sync`, `_auto_sync`, research runs),
   `cli._embed_imported` and `cli.embed_cmd`: a `RemoteError` ends the pass with a warning;
   committed slices stay, the rest is embedded on the next run
-- [ ] add `RemoteError` to `TOOL_ERRORS` (with a hint) and `AUTO_SYNC_ERRORS`
-- [ ] write tests: a 5xx/timeout during `search` gives lexical hits plus a warning, in the CLI
+- [x] add `RemoteError` to `TOOL_ERRORS` (with a hint) and `AUTO_SYNC_ERRORS`
+- [x] write tests: a 5xx/timeout during `search` gives lexical hits plus a warning, in the CLI
   and the MCP tool; a rerank failure gives fused order plus a warning
-- [ ] write tests: each pass caller stops cleanly, keeps committed slices, and the next run
+- [x] write tests: each pass caller stops cleanly, keeps committed slices, and the next run
   picks up the rest; an auto-sync inside `search` whose embedding fails still answers
-- [ ] run tests - must pass before next task
+- [x] ➕ `embed --reembed` asks the endpoint before it drops the stored vectors (one request of as
+  many short fixed texts as a slice holds), so a refused key or a dead endpoint costs nothing
+- [x] ➕ `grepogram embed` exits 1 on a remote failure with the units embedded and remaining;
+  `RemoteError.hint` says what to fix, and warnings carry it
+- [x] run tests - must pass before next task
 
 ### Task 7: Cohere-style and TEI remote rerankers
 

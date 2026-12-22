@@ -98,6 +98,7 @@ from grepogram.models import (
     SearchResult,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteError
 from grepogram.rerank import Reranker
 from grepogram.search import UnknownMessage
 from grepogram.sources import AmbiguousTarget, SourceError
@@ -213,6 +214,7 @@ TOOL_ERRORS: tuple[type[Exception], ...] = (
     SyncInProgress,
     ConfigError,
     ModelUnavailable,
+    RemoteError,
     FilterError,
     SourceError,
     UnknownMessage,
@@ -234,6 +236,7 @@ AUTO_SYNC_ERRORS: tuple[type[Exception], ...] = (
     SessionError,
     SyncInProgress,
     ConfigError,
+    RemoteError,
     tg_errors.RPCError,
     OSError,
 )
@@ -638,7 +641,7 @@ def hint_for(exc: BaseException) -> str | None:
         return PICK_HINT
     if isinstance(exc, UnknownMessage):
         return MESSAGE_HINT
-    if isinstance(exc, research.ResearchError):
+    if isinstance(exc, research.ResearchError | RemoteError):
         return exc.hint
     return None
 
