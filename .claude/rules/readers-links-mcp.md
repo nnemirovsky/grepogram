@@ -39,7 +39,12 @@ paths:
   which is what sends headers at once and pings during a long call). Each request gets a fresh
   server instance with no client capabilities: no elicitation, no session, and
   `notifications/cancelled` cancels nothing (a disconnect or a shutdown does). Any new tool must
-  work without them. The stdio server is built with none of these options.
+  work without them. The stdio server is built with none of these options. Progress notifications
+  do work: they go out on the call's own stream (`mcp._reporting_progress`), which is what keeps
+  Claude Code from dropping a long call after five idle minutes, an SSE ping being no progress.
+- At `-v` the log still holds no argument or result over HTTP: `log.NOISY_LOGGERS` floors `mcp`
+  and `sse_starlette` at INFO (the latter logs every chunk at DEBUG), and `log._WithoutArguments`
+  cuts the SDK's root-logger validation warnings.
 - HTTP tests build a fresh server per test and run it inside
   `async with server.session_manager.run():` (the app's lifespan does this once per instance).
   httpx's `ASGITransport` sends no lifespan events and buffers the whole body, so streaming and

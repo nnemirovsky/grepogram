@@ -153,12 +153,17 @@ never change the git identity.
   account that config no longer lists (`sources.AccountRemoved` — `accounts rm` saved while
   the target resolved), and `config.save` parses its own text back before writing, so no
   writer can leave a file `config.load` refuses and lock every command and the server out.
-- **No MCP tool body runs on the event loop.** An offline tool is a plain function wrapped by
-  `mcp.guarded`, which runs it through `sync.joined_to_thread`, and a coroutine tool takes
-  `guarded_async` and hands its blocking work over the same way. One slow call would otherwise stall
-  the SSE pings and every other client. A cancelled call still waits for its thread, locks held and
-  stdout redirected. `sources_remove` calls queue on `AppState.removal_lock`, syncs wait on it
-  before taking the `SyncLock`, and a removal during a `research_run` is refused.
+- **MCP tools keep their blocking work off the event loop.** An offline tool is a plain function
+  wrapped by `mcp.guarded`, which runs it through `sync.joined_to_thread`, and a coroutine tool
+  takes `guarded_async` and hands its blocking work over the same way, every database statement of
+  its own included: on the loop it waits for whatever transaction holds the connection, and the
+  SSE pings and every other client wait with it. Not covered: the statements `sync.sync_all`,
+  `research.run` and an online `research.discover` run between their awaits, which can still stall
+  the loop behind another thread's transaction. A cancelled call waits for a thread that started,
+  locks held and stdout redirected. `sources_remove` calls queue on `AppState.removal_lock`, syncs
+  wait on it before taking the `SyncLock`, and a removal during a `research_run` is refused.
+  `guarded_async` also sends progress notifications (elapsed time and a fixed phrase, nothing
+  else) to a client that sent a progress token.
 - **Over HTTP the client's permission prompt is the only human gate.** The server is stateless, so
   there is no elicitation and `research_approve` hands the agent the token. A non-loopback `--host`
   refuses to start without `GREPOGRAM_MCP_TOKEN`. The bearer check is pure ASGI so that it neither
@@ -285,7 +290,7 @@ checked by `tests/test_plugin.py`:
   CLI JSON shapes (`index_age_min`, the hit and candidate fields, `summary` / `confirm` /
   `command` with exit 3), and a change to any of them is mirrored in `plugin/skills/*` (a test
   pins the field names and constants the skills quote);
-- the markdown under `plugin/` is deliberately not wrapped at 100 columns, unlike the rest of the
+- the markdown under `plugin/` (and `deploy/README.md`) is deliberately not wrapped at 100 columns, unlike the rest of the
   repo's markdown: Claude reads it, and a paragraph per line diffs fine;
 - never write the icon's file name in any text file (a test scans the top-level files and the
   project's own directories for it).
@@ -297,6 +302,7 @@ project's own drawing: Telegram's API terms forbid using its official logo. The 
 (SIL OFL), outlined.
 
 `deploy/` is the server recipe (Dockerfile, compose file, sync loop, its own README) for
-`grepogram-mcp --http`. It has no automated tests, so a change there is built and run by hand.
+`grepogram-mcp --http`. Only the loop script's interval check is tested (`tests/test_deploy.py`),
+so a change there is built and run by hand.
 
 Plans live in `docs/plans/`, finished ones in `docs/plans/completed/`.

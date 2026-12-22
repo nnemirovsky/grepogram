@@ -1,10 +1,14 @@
 import asyncio
+import contextlib
 import dataclasses
 import fcntl
 import json
 import logging
 import os
+import queue
+import re
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -17,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 import uvicorn
@@ -38,6 +43,7 @@ from grepogram import sources as sourcing
 from grepogram import sync as syncing
 from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
 from grepogram.filters import InvalidDate, UnknownChat
+from grepogram.log import setup_logging
 from grepogram.models import (
     DEFAULT_ACCOUNT,
     AccountCfg,
@@ -1578,29 +1584,9 @@ INIT = {
 }
 
 
-async def _request(
-    app: Any,
-    message: str,
-    *,
-    token: str | bytes | None = TOKEN,
-    host: str = "127.0.0.1:8765",
-    origin: str | None = None,
-    authorization: bytes | None = None,
-) -> tuple[int, dict[bytes, bytes], bytes]:
-    """One POST to the ASGI app, with no session id; ``(status, headers, body)``."""
-    headers = [
-        (b"host", host.encode()),
-        (b"content-type", b"application/json"),
-        (b"accept", b"application/json, text/event-stream"),
-    ]
-    if token is not None:
-        raw = token.encode() if isinstance(token, str) else token
-        authorization = b"Bearer " + raw
-    if authorization is not None:
-        headers.append((b"authorization", authorization))
-    if origin is not None:
-        headers.append((b"origin", origin.encode()))
-    scope = {
+def _scope(*headers: tuple[bytes, bytes]) -> dict[str, Any]:
+    """The ASGI scope of one ``POST /mcp``."""
+    return {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
@@ -1610,10 +1596,34 @@ async def _request(
         "raw_path": b"/mcp",
         "query_string": b"",
         "root_path": "",
-        "headers": headers,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"),
+            *headers,
+        ],
         "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", 8765),
     }
+
+
+async def _request(
+    app: Any,
+    message: str,
+    *,
+    token: str | None = TOKEN,
+    host: str = "127.0.0.1:8765",
+    origin: str | None = None,
+    authorization: bytes | None = None,
+) -> tuple[int, dict[bytes, bytes], bytes]:
+    """One POST to the ASGI app, with no session id; ``(status, headers, body)``."""
+    headers = [(b"host", host.encode())]
+    if token is not None:
+        authorization = b"Bearer " + token.encode()
+    if authorization is not None:
+        headers.append((b"authorization", authorization))
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
+    scope = _scope(*headers)
     done = asyncio.Event()
     pending = [{"type": "http.request", "body": message.encode(), "more_body": False}]
     sent: list[Any] = []
@@ -1786,6 +1796,50 @@ def _main(argv: list[str]) -> None:
         mcp_logger.setLevel(level)
 
 
+@pytest.mark.parametrize("host", ["localhost", "::1", "127.0.0.2"])
+def test_main_takes_every_spelling_of_loopback_without_a_token(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    config.save(Config(telegram=KEYS), Paths.from_env())
+    monkeypatch.delenv(tools.TOKEN_ENV, raising=False)
+    seen = _serve_nothing(monkeypatch)
+    _main(["--http", "--host", host])
+    assert seen["config"].host == host
+    assert seen["config"].timeout_graceful_shutdown == tools.SHUTDOWN_GRACE_S
+
+
+async def test_http_refuses_two_authorization_headers(state: tools.AppState) -> None:
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, TOKEN)
+    good, bad = f"Bearer {TOKEN}".encode(), b"Bearer wrong"
+    async with server.session_manager.run():
+        for first, second in ((good, bad), (bad, good)):
+            scope = _scope(
+                (b"host", b"127.0.0.1:8765"),
+                (b"authorization", first),
+                (b"authorization", second),
+            )
+            sent: list[Any] = []
+
+            async def receive() -> Any:
+                return {"type": "http.disconnect"}
+
+            async def send(event: Any, sent: list[Any] = sent) -> None:
+                sent.append(event)
+
+            await app(scope, receive, send)
+            assert sent[0]["status"] == 401
+
+
+async def test_http_defaults_serve_loopback_names_without_a_port(state: tools.AppState) -> None:
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, None)
+    async with server.session_manager.run():
+        for host in ("127.0.0.1", "localhost", "[::1]", "localhost:1"):
+            status, _, _ = await _request(app, _rpc("initialize", 1, **INIT), host=host)
+            assert status == 200, host
+
+
 @pytest.mark.parametrize("token", [None, "", "   ", TOKEN])
 def test_main_serves_http_on_loopback(
     tmp_home: Path,
@@ -1830,15 +1884,27 @@ def test_main_refuses_to_serve_other_machines_without_a_token(
     assert not seen and tools._bound is None
 
 
-def test_main_serves_other_machines_with_a_token(
+async def test_main_serves_other_machines_with_a_token(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config.save(Config(telegram=KEYS), Paths.from_env())
     monkeypatch.setenv(tools.TOKEN_ENV, TOKEN)
     seen = _serve_nothing(monkeypatch)
-    _main(["--http", "--host", "0.0.0.0", "--port", "9000", "--allowed-host", "mcp.example.org"])
+    argv = ["--http", "--host", "0.0.0.0", "--port", "9000"]
+    argv += ["--allowed-host", "mcp.example.org", "--allowed-origin", "https://a.example"]
+    _main(argv)
     assert (seen["config"].host, seen["config"].port) == ("0.0.0.0", 9000)
-    assert isinstance(seen["config"].app, tools.BearerAuth)
+    app = seen["config"].app
+    assert isinstance(app, tools.BearerAuth)
+    inner: Any = app.app
+    message = _rpc("initialize", 1, **INIT)
+    host = "mcp.example.org"
+    async with inner.router.lifespan_context(inner):
+        status, headers, _ = await _request(app, message, host=host)
+        assert status == 200 and b"mcp-session-id" not in headers, "stateless"
+        assert (await _request(app, message, host=host, origin="https://a.example"))[0] == 200
+        assert (await _request(app, message, host=host, origin="https://b.example"))[0] == 403
+        assert (await _request(app, message))[0] == 421
 
 
 @pytest.mark.parametrize(
@@ -1986,6 +2052,100 @@ def test_server_speaks_json_rpc_over_real_stdio(tmp_home: Path) -> None:
     listed = by_id[2]["result"]["tools"]
     assert sorted(tool["name"] for tool in listed) == sorted(tool.__name__ for tool in tools.TOOLS)
     assert "grepogram-mcp serving" in completed.stderr
+
+
+# --- stopping the HTTP server ------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _http_process(
+    home: Path, prelude: str = ""
+) -> Iterator[tuple[subprocess.Popen[str], int, list[str]]]:
+    """``grepogram-mcp --http`` on a free loopback port, after ``prelude`` ran in its process:
+    ``(process, port, stderr lines so far)``."""
+    code = f"import time, pathlib\nfrom grepogram import mcp as tools\n{prelude}\ntools.main()"
+    env = {**os.environ, "GREPOGRAM_HOME": str(home), "GREPOGRAM_FAKE_MODELS": "1"}
+    env.pop(tools.TOKEN_ENV, None)
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, "--http", "--port", "0"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    lines: list[str] = []
+    ports: queue.Queue[int] = queue.Queue()
+
+    def read() -> None:
+        assert process.stderr is not None
+        for line in process.stderr:
+            lines.append(line)
+            found = re.search(r"Uvicorn running on http://127\.0\.0\.1:(\d+)", line)
+            if found:
+                ports.put(int(found[1]))
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+        yield process, ports.get(timeout=60), lines
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(30)
+        reader.join(30)
+
+
+def _stopped(process: subprocess.Popen[str], lines: list[str]) -> None:
+    assert process.wait(30) == 0, "".join(lines)
+    assert process.stdout is not None and process.stdout.read() == ""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_the_http_server_stops_cleanly_over_an_unfinished_request(
+    tmp_home: Path, signum: signal.Signals
+) -> None:
+    config.save(Config(telegram=KEYS), Paths.from_env())
+    prelude = "tools.SHUTDOWN_GRACE_S = 1"
+    with _http_process(tmp_home, prelude) as (process, port, lines):
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as client:
+            client.sendall(
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                b"Accept: application/json, text/event-stream\r\nContent-Length: 500\r\n\r\n{"
+            )
+            # a second request answered means the loop has read the first one's headers
+            assert httpx.get(f"http://127.0.0.1:{port}/nowhere", trust_env=False).status_code == 404
+            process.send_signal(signum)
+            _stopped(process, lines)
+    assert any("grepogram-mcp stopped" in line for line in lines)
+
+
+def test_the_http_server_waits_for_a_writer_before_it_stops(tmp_home: Path) -> None:
+    config.save(Config(telegram=KEYS), Paths.from_env())
+    started, written = tmp_home / "started", tmp_home / "written"
+    prelude = f"""
+def slow(state, parsed):
+    pathlib.Path({str(started)!r}).touch()
+    time.sleep(2)
+    state.conn.execute("SELECT 1")
+    pathlib.Path({str(written)!r}).touch()
+    return {{}}
+tools._remove_source = slow
+tools.SHUTDOWN_GRACE_S = 0
+"""
+    call = _rpc("tools/call", 1, name="sources_remove", arguments={"target": "chat:@news"})
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    with _http_process(tmp_home, prelude) as (process, port, lines):
+        url = f"http://127.0.0.1:{port}/mcp"
+        with (
+            httpx.Client(trust_env=False) as client,
+            client.stream("POST", url, content=call, headers=headers),
+        ):
+            deadline = time.monotonic() + 30
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            process.send_signal(signal.SIGTERM)
+            _stopped(process, lines)
+    assert written.exists()
 
 
 # --- account scopes and provenance -----------------------------------------------------------
@@ -3131,6 +3291,52 @@ async def test_concurrent_removals_queue_instead_of_refusing_each_other(
     assert config.load(paths).sources == []
 
 
+async def test_a_failed_research_run_leaves_removals_possible(
+    researching: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _discovered()
+
+    async def run(*args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("gone")
+
+    monkeypatch.setattr(research, "run", run)
+    assert "gone" in (await tools.research_run(1))["error"]
+    after = await tools.sources_remove("folder:Nowhere")
+    assert after["hint"] != tools.LOCK_HINT
+
+
+async def test_a_research_run_loads_its_model_off_the_loop_and_waits_for_a_removal(
+    researching: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _discovered()
+    state = tools._app()
+    real, threads = state.embedder, []
+
+    def embedder() -> Any:
+        threads.append(threading.get_ident())
+        return real()
+
+    monkeypatch.setattr(state, "embedder", embedder)
+    async with state.removal_lock:
+        running = asyncio.create_task(tools.research_run(1))
+        await asyncio.sleep(0.1)
+        assert not running.done() and not state.research_running
+    assert "error" not in await running
+    assert threads and threading.get_ident() not in threads
+
+
+async def test_a_search_waits_for_a_removal_no_longer_than_its_budget(
+    bind: Callable[..., tools.AppState], conn: sqlite3.Connection
+) -> None:
+    chat_ru.load(conn, synced_at=1)
+    state = bind(replace(CFG, search=replace(CFG.search, auto_sync_budget_s=1)))
+    async with state.removal_lock, asyncio.timeout(20):
+        found = await tools.search("DNI", mode="lexical")
+    assert found["hits"] and found["synced"] is False
+    assert f"auto-sync skipped: {tools.REMOVAL_RUNNING}" in found["warnings"]
+    assert not state.sync_lock.locked()
+
+
 async def test_a_sync_started_during_a_removal_waits_for_it(
     state: tools.AppState, paths: Paths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3204,24 +3410,7 @@ async def test_a_skip_is_checked_inside_its_writing_transaction(
 
 async def _hang_up(app: Any, message: str, gone: asyncio.Event) -> None:
     """One POST whose client disconnects once ``gone`` is set."""
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/mcp",
-        "raw_path": b"/mcp",
-        "query_string": b"",
-        "root_path": "",
-        "headers": [
-            (b"host", b"127.0.0.1:8765"),
-            (b"content-type", b"application/json"),
-            (b"accept", b"application/json, text/event-stream"),
-        ],
-        "client": ("127.0.0.1", 50000),
-        "server": ("127.0.0.1", 8765),
-    }
+    scope = _scope((b"host", b"127.0.0.1:8765"))
     pending = [{"type": "http.request", "body": message.encode(), "more_body": False}]
 
     async def receive() -> Any:
@@ -3307,6 +3496,147 @@ async def test_a_cancelled_write_over_stdio_holds_its_locks_and_answers_others(
     assert config.load(paths).sources == []
 
 
+async def _cancelled_only_once_done(
+    call: "asyncio.Task[Any]", started: threading.Event, release: threading.Event
+) -> None:
+    await _until(started)
+    call.cancel()
+    await asyncio.sleep(0.05)
+    assert not call.done(), "the call was let go while its thread still ran"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
+async def test_a_cancelled_guarded_tool_waits_for_its_thread(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release, log = _held(monkeypatch, retrieval, "thread")
+    await _cancelled_only_once_done(asyncio.create_task(tools.thread(ARG, 5)), started, release)
+    assert log == ["released", "done"]
+
+
+async def test_a_cancelled_sources_add_waits_for_its_save(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release, log = _held(monkeypatch, config, "save")
+    await _cancelled_only_once_done(
+        asyncio.create_task(tools.sources_add("@news")), started, release
+    )
+    assert log == ["released", "done"]
+
+
+async def test_a_cancelled_sync_waits_for_its_index_step_without_spinning(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn.execute("UPDATE messages SET indexed = 0 WHERE chat_id = ?", (ARG,))
+    started, release, log = _held(monkeypatch, syncing, "on_chat_synced")
+    scope = anyio.CancelScope()
+
+    async def call() -> None:
+        with scope:
+            await tools.sync(budget_s=30)
+
+    task = asyncio.create_task(call())
+    await _until(started)
+    scope.cancel()
+    await asyncio.sleep(0.05)
+    loop: Any = asyncio.get_running_loop()
+    real = loop._run_once
+    turns: list[None] = []
+
+    def counted() -> None:
+        turns.append(None)
+        real()
+
+    monkeypatch.setattr(loop, "_run_once", counted)
+    await asyncio.sleep(0.2)
+    monkeypatch.undo()
+    assert not task.done() and len(turns) < 50
+    release.set()
+    await task
+    assert log[:2] == ["released", "done"]
+
+
+# --- the connection lock and the event loop ----------------------------------------------------
+
+
+async def _answers_while_held(
+    call: Callable[[], Awaitable[tools.ToolResult]], *conns: sqlite3.Connection
+) -> None:
+    """``call`` against ``conns`` that another thread holds in a transaction: the loop keeps
+    running, and the call ends once the transaction does."""
+    held, release = threading.Event(), threading.Event()
+    gave_up: list[bool] = []
+
+    def hold() -> None:
+        with contextlib.ExitStack() as stack:
+            for conn in conns:
+                stack.enter_context(db.transaction(conn))
+            held.set()
+            gave_up.append(not release.wait(5))
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(10)
+    task = asyncio.ensure_future(call())
+    await asyncio.sleep(0.1)
+    free = holder.is_alive() and not task.done()
+    release.set()
+    result = await task
+    holder.join()
+    assert free and gave_up == [False], "the event loop waited for the transaction"
+    assert "error" not in result, result
+
+
+@pytest.mark.parametrize("tool", ["search", "stale search", "sync", "sources_add"])
+async def test_a_held_transaction_does_not_hold_the_loop(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    # the statements a sync itself runs are on the loop and documented so; these are the tools'
+    async def synced(*args: Any, **kwargs: Any) -> SyncReport:
+        return SyncReport()
+
+    monkeypatch.setattr(syncing, "sync_all", synced)
+    if tool == "stale search":
+        db.set_last_sync_run(conn, 1)
+    calls: dict[str, Callable[[], Awaitable[tools.ToolResult]]] = {
+        "search": lambda: tools.search("DNI", mode="lexical"),
+        "stale search": lambda: tools.search("DNI", mode="lexical"),
+        "sync": lambda: tools.sync(budget_s=5),
+        "sources_add": lambda: tools.sources_add("@news"),
+    }
+    await _answers_while_held(calls[tool], conn)
+
+
+@pytest.mark.parametrize(
+    "tool", ["research_discover", "research_approve", "confirmed approve", "research_run"]
+)
+async def test_a_held_transaction_does_not_hold_the_loop_for_research(
+    researching: FakeClient, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    await _discovered()
+    state = tools._app()
+    rdb = state.research_store(state.config())
+
+    async def run(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(research, "run", run)
+    monkeypatch.setattr(research, "report_document", lambda report: {"warnings": []})
+    context: Any = FakeContext(capabilities=None)
+    token = (await tools.research_approve(1, ["1"], context))["confirm"]
+    if tool == "research_discover":
+        monkeypatch.undo()
+    calls: dict[str, Callable[[], Awaitable[tools.ToolResult]]] = {
+        "research_discover": lambda: tools.research_discover(1, offline=True),
+        "research_approve": lambda: tools.research_approve(1, ["1"], context),
+        "confirmed approve": lambda: tools.research_approve(1, ["1"], context, confirm=token),
+        "research_run": lambda: tools.research_run(1),
+    }
+    await _answers_while_held(calls[tool], conn, rdb)
+
+
 async def test_a_cancelled_search_keeps_stdout_redirected_until_its_thread_ends(
     state: tools.AppState, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -3332,6 +3662,86 @@ async def test_a_cancelled_search_keeps_stdout_redirected_until_its_thread_ends(
     captured = capfd.readouterr()
     assert captured.out == "" and "late noise" in captured.err
     assert sys.stdout is before
+
+
+@pytest.mark.parametrize("asked", [True, False])
+async def test_a_slow_call_over_http_reports_progress_to_a_client_that_asked(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch, asked: bool
+) -> None:
+    monkeypatch.setattr(tools, "PROGRESS_EVERY_S", 0.02)
+    started, release, _ = _held(monkeypatch, retrieval, "thread")
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, None)
+    meta: dict[str, object] = {"_meta": {"progressToken": "abc"}} if asked else {}
+    call = _rpc("tools/call", 1, name="thread", arguments={"chat_id": ARG, "msg_id": 5}, **meta)
+    async with server.session_manager.run():
+        request = asyncio.create_task(_request(app, call, token=None))
+        await _until(started)
+        await asyncio.sleep(0.2)
+        release.set()
+        status, _, body = await request
+    frames = [json.loads(x[5:]) for x in body.decode().splitlines() if x.startswith("data:")]
+    *progress, reply = frames
+    assert status == 200 and reply["result"]["structuredContent"]["messages"]
+    assert bool(progress) == asked
+    for frame in progress:
+        assert frame["method"] == "notifications/progress"
+        assert frame["params"]["progressToken"] == "abc"
+        assert frame["params"]["message"] == "still working"
+    values = [frame["params"]["progress"] for frame in progress]
+    assert values == sorted(set(values))
+
+
+async def test_a_slow_call_over_stdio_reports_progress(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "PROGRESS_EVERY_S", 0.02)
+    started, release, _ = _held(monkeypatch, retrieval, "thread")
+    seen = asyncio.Event()
+
+    async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+        assert message == "still working"
+        seen.set()
+
+    server = tools.build_server()
+    async with asyncio.timeout(30), create_connected_server_and_client_session(server) as client:
+        call = asyncio.create_task(
+            client.call_tool("thread", {"chat_id": ARG, "msg_id": 5}, progress_callback=on_progress)
+        )
+        await seen.wait()
+        release.set()
+        assert not (await call).isError
+
+
+async def test_a_debug_log_of_http_calls_holds_no_text_query_or_token(
+    researching: FakeClient, paths: Paths, conn: sqlite3.Connection
+) -> None:
+    await _discovered()
+    chat_ru.load(conn, synced_at=int(time.time()))
+    setup_logging(paths, logging.DEBUG, stderr=False)
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, TOKEN)
+    query = "DNI zzsecretquery"
+
+    async def call(name: str, **arguments: object) -> dict[str, Any]:
+        status, _, body = await _request(app, _rpc("tools/call", 1, name=name, arguments=arguments))
+        assert status == 200
+        result: dict[str, Any] = _sse(body)["result"]["structuredContent"]
+        return result
+
+    async with server.session_manager.run():
+        found = await call("search", query=query, mode="lexical")
+        token = (await call("research_approve", session_id=1, items=["1"]))["confirm"]
+        bad = _rpc("tools/call", 2, name="search", arguments="zzbadarguments " + query)
+        assert (await _request(app, bad))[0] == 200
+        note = _rpc("notifications/cancelled", requestId={"zzbadnotification": query})
+        assert (await _request(app, note))[0] == 202
+    logged = paths.log_file.read_text(encoding="utf-8")
+    assert "Failed to validate request: " in logged and "validation error" in logged
+    assert "Failed to validate notification" in logged
+    snippet = found["hits"][0]["snippet"][:20]
+    for secret in ("zzsecretquery", "zzbad", token, TOKEN, snippet):
+        assert secret not in logged, secret
 
 
 async def test_a_slow_call_streams_its_headers_and_pings(

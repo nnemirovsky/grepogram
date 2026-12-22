@@ -26,9 +26,16 @@ The tools that talk to Telegram (``sync``, ``dialogs``, ``sources_add``, ``resea
 ``research_run``), ``research_approve``, which waits for the user's answer, and ``search``, which
 may refresh a stale index first, are coroutines of their own; the offline tools are plain
 functions that :func:`guarded` runs on a worker thread
-(:func:`grepogram.sync.joined_to_thread`), so no tool body holds up the event loop, the SSE pings
-or another client, and a cancelled call (a client that hung up, a shutdown) never leaves a thread
-writing behind it. Several
+(:func:`grepogram.sync.joined_to_thread`), and the coroutine tools hand their own database reads
+and writes over the same way, since a statement run on the loop waits there for whatever
+transaction holds the connection. The exception is the statements that
+:func:`grepogram.sync.sync_all`, :func:`grepogram.research.run` and an online
+:func:`grepogram.research.discover` run between their awaits: they are short, but one of them can
+still wait on the loop for a transaction of another thread (the index step of another account's
+chat in the same run, or, for a discover, a sync or a removal), and every client waits with it. A
+cancelled call (a client that hung up, a shutdown) never leaves a thread writing behind it. While
+a call runs, a client that sent a progress token is told every :data:`PROGRESS_EVERY_S` seconds
+that it is still working. Several
 Telegram accounts may be signed in at once: ``sync`` and the refresh inside ``search`` connect
 every one of them (:meth:`AppState.telegrams`) and go on without an account whose session is
 missing or signed out, reporting it with the command that signs it in; ``dialogs`` and
@@ -92,6 +99,7 @@ from typing import Any, TextIO, TypedDict
 import uvicorn
 from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.lowlevel.server import request_ctx
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -115,6 +123,7 @@ from grepogram.models import (
     Grant,
     LimitOverrides,
     MessageView,
+    ResearchSession,
     SearchMode,
     SearchResult,
 )
@@ -132,7 +141,14 @@ SERVER_NAME = "grepogram"
 TOKEN_ENV = "GREPOGRAM_MCP_TOKEN"
 HTTP_HOST = "127.0.0.1"
 HTTP_PORT = 8765
-ALLOWED_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+SHUTDOWN_GRACE_S = 5
+"""How long a stopping HTTP server waits for open requests before it cancels them."""
+PROGRESS_EVERY_S = 30.0
+"""How often a running call reports progress to a client that asked for it. Claude Code gives up
+on a remote call that says nothing for five minutes."""
+ALLOWED_HOSTS = tuple(
+    f"{name}{port}" for name in ("127.0.0.1", "localhost", "[::1]") for port in ("", ":*")
+)
 """The ``Host`` headers the HTTP server answers to when no ``--allowed-host`` names others."""
 INSTRUCTIONS = """\
 grepogram searches a local index of the Telegram chats the user opted in to: hybrid retrieval \
@@ -184,6 +200,9 @@ when done (the sources stay). Approving a chat approves nothing found inside it.
 - Corroboration counts distinct origins: forwards and copies of one post are one source, not \
 independent confirmation, however many chats repeat them. Say so when a claim rests on one \
 forwarded post, and prefer evidence from independent chats.
+- When this server is reached over HTTP it runs on another machine than your shell: every \
+`grepogram` command in a hint or a `command` field is for the server's shell. Give it to the \
+user and never run it locally.
 - A result with `error` explains what went wrong and `hint` what to do next; `warnings` are \
 advisory and the hits alongside them are valid.
 """
@@ -198,6 +217,10 @@ LOCK_HINT = "another grepogram process (the CLI or a second server) is syncing; 
 SYNC_RUNNING = (
     "a sync started by another tool call is still running; the hits come from the index as it "
     "is — search again when it ends"
+)
+REMOVAL_RUNNING = (
+    "a source is still being removed; the hits come from the index as it is — search again when "
+    "it ends"
 )
 MODEL_HINT = (
     "for a local model install the dense extra (`uv sync --extra dense`) and restart the MCP "
@@ -733,13 +756,52 @@ def guarded_async[**P](
 
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
-        with stdout_to_stderr:
+        with stdout_to_stderr, _reporting_progress():
             try:
                 return await fn(*args, **kwargs)
             except TOOL_ERRORS as exc:
                 return tool_failure(fn.__name__, exc)
 
     return wrapper
+
+
+# --- progress --------------------------------------------------------------------------------
+
+
+@contextmanager
+def _reporting_progress() -> Iterator[None]:
+    """Tell the client the call is alive every :data:`PROGRESS_EVERY_S` while the block runs, if
+    it sent a progress token. A notification says how long the call has run and nothing about it:
+    no query, chat or message text."""
+    try:
+        request = request_ctx.get()
+    except LookupError:  # a tool called directly, outside any request
+        yield
+        return
+    token = None if request.meta is None else request.meta.progressToken
+    if token is None:
+        yield
+        return
+    session, request_id = request.session, str(request.request_id)
+
+    async def beat() -> None:
+        started = time.monotonic()
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY_S)
+            elapsed = time.monotonic() - started
+            try:
+                await session.send_progress_notification(
+                    token, elapsed, message="still working", related_request_id=request_id
+                )
+            except Exception as exc:  # the client is gone; the call ends on its own
+                log.debug("progress not sent: %s", type(exc).__name__)
+                return
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 # --- tools -----------------------------------------------------------------------------------
@@ -782,14 +844,18 @@ async def search(
     cfg = state.config()
     warnings: list[str] = []
     synced = False
-    if _stale(state, cfg):
+    # every statement goes to a thread: on the loop it would wait there for whatever transaction
+    # holds the connection, and everything else with it
+    if await syncing.joined_to_thread(functools.partial(_stale, state, cfg)):
         synced, warnings = await _auto_sync(state, cfg)
-    selected = filters.resolve_filters(state.conn, cfg, chats, since, until)
+
+    def find() -> SearchResult:
+        selected = filters.resolve_filters(state.conn, cfg, chats, since, until)
+        return _retrieve(state, cfg, query, selected, k, mode, rerank, full, accounts)
+
     # joined, not abandoned: a cancelled search must not leave a thread running past the stdout
     # redirect
-    result = await syncing.joined_to_thread(
-        functools.partial(_retrieve, state, cfg, query, selected, k, mode, rerank, full, accounts)
-    )
+    result = await syncing.joined_to_thread(find)
     result = dataclasses.replace(result, warnings=[*warnings, *result.warnings], synced=synced)
     return asdict(result)
 
@@ -823,19 +889,25 @@ async def _auto_sync(state: AppState, cfg: Config) -> tuple[bool, list[str]]:
     whatever ``search.auto_sync_budget_s`` is set to.
     """
     budget_s = cfg.search.auto_sync_budget_s
+    deadline = asyncio.get_running_loop().time() + budget_s
     try:
-        async with asyncio.timeout(budget_s):
+        async with asyncio.timeout_at(deadline):
             await state.sync_lock.acquire()
     except TimeoutError:
         log.warning("auto-sync skipped: a sync in this process still runs after %ss", budget_s)
         return False, [f"auto-sync skipped: {SYNC_RUNNING}"]
     try:
-        if not _stale(state, cfg):
+        if not await syncing.joined_to_thread(functools.partial(_stale, state, cfg)):
             log.debug("auto-sync: the index was refreshed while this call waited")
             return False, []
         embedder = await syncing.joined_to_thread(state.embedder)
         async with state.telegrams() as accounts:
-            await state.removals_done()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await state.removals_done()
+            except TimeoutError:
+                log.warning("auto-sync skipped: a source removal still runs after %ss", budget_s)
+                return False, [f"auto-sync skipped: {REMOVAL_RUNNING}"]
             report = await syncing.sync_all(
                 accounts.clients,
                 state.conn,
@@ -981,7 +1053,9 @@ async def sync(budget_s: int = 45) -> ToolResult:
         **asdict(report),
         "warnings": warnings,
         "accounts_skipped": skipped_list(accounts),
-        "index_age_min": retrieval.index_age_min(state.conn),
+        "index_age_min": await syncing.joined_to_thread(
+            functools.partial(retrieval.index_age_min, state.conn)
+        ),
     }
 
 
@@ -1086,12 +1160,12 @@ async def sources_add(
         added = await sourcing.add_source(
             state.config(), parsed, catalog, since=since, comments=comments, account=name
         )
-    # `db.upsert_chat` overwrites `source_id`, so a live source over an imported chat would drop
-    # the `import:` tag every protection of that history keys on; the CLI refuses the same way
-    sourcing.refuse_imported(state.conn, added.dialogs, name)
     dialog = None if added.folder is not None else added.dialogs[0]
 
     def save() -> None:
+        # `db.upsert_chat` overwrites `source_id`, so a live source over an imported chat would
+        # drop the `import:` tag every protection of that history keys on; the CLI refuses the same
+        sourcing.refuse_imported(state.conn, added.dialogs, name)
         with state.editing_config() as current:
             state.save_config(sourcing.with_source(current, added.source, dialog))
 
@@ -1254,6 +1328,18 @@ def research_start(
     return research.session_document(session)
 
 
+async def _research_session(
+    state: AppState, cfg: Config, session_id: int
+) -> tuple[sqlite3.Connection, ResearchSession]:
+    """``research.db`` and the active session ``session_id``, both read on a worker thread."""
+
+    def read() -> tuple[sqlite3.Connection, ResearchSession]:
+        rdb = state.research_store(cfg)
+        return rdb, research.active_session(rdb, session_id)
+
+    return await syncing.joined_to_thread(read)
+
+
 @guarded_async
 async def research_discover(session_id: int, offline: bool = False) -> ToolResult:
     """Find the chats a research session's chats lead to — links, hidden hyperlinks, mentions,
@@ -1269,8 +1355,7 @@ async def research_discover(session_id: int, offline: bool = False) -> ToolResul
     """
     state = _app()
     cfg = state.config()
-    rdb = state.research_store(cfg)
-    session = research.active_session(rdb, session_id)
+    rdb, session = await _research_session(state, cfg, session_id)
     if offline:
         report = await syncing.joined_to_thread(
             functools.partial(research.discover_offline, rdb, state.conn, cfg, session.id)
@@ -1345,8 +1430,12 @@ async def research_approve(
     """
     state = _app()
     cfg = state.config()
-    rdb = state.research_store(cfg)
-    approval = research.prepare_approval(rdb, state.conn, cfg, session_id, items)
+
+    def prepare() -> tuple[sqlite3.Connection, research.Approval]:
+        rdb = state.research_store(cfg)
+        return rdb, research.prepare_approval(rdb, state.conn, cfg, session_id, items)
+
+    rdb, approval = await syncing.joined_to_thread(prepare)
     summary = approval.summary
     asked: ToolResult = {
         "session_id": session_id,
@@ -1370,10 +1459,14 @@ async def research_approve(
     if refused:
         log.info("research session %d: a confirmation token was refused", session_id)
         return {**to_confirm, "error": refused, "hint": CONFIRM_HINT}
-    granted = research.grant(
-        rdb, state.conn, cfg, session_id, approval.items, via="confirm", summary=summary
-    )
-    return _approved(rdb, session_id, granted, asked)
+
+    def grant() -> ToolResult:
+        granted = research.grant(
+            rdb, state.conn, cfg, session_id, approval.items, via="confirm", summary=summary
+        )
+        return _approved(rdb, session_id, granted, asked)
+
+    return await syncing.joined_to_thread(grant)
 
 
 async def _elicit_approval(
@@ -1402,16 +1495,20 @@ async def _elicit_approval(
     if not approved:
         log.info("research session %d: the user did not approve (%s)", session_id, answer.action)
         return {**asked, "answer": answer.action, "hint": DECLINED_HINT}
-    granted = research.grant(
-        rdb,
-        state.conn,
-        cfg,
-        session_id,
-        approval.items,
-        via="elicitation",
-        summary=approval.summary,
-    )
-    return {**_approved(rdb, session_id, granted, asked), "answer": answer.action}
+
+    def grant() -> ToolResult:
+        granted = research.grant(
+            rdb,
+            state.conn,
+            cfg,
+            session_id,
+            approval.items,
+            via="elicitation",
+            summary=approval.summary,
+        )
+        return _approved(rdb, session_id, granted, asked)
+
+    return {**await syncing.joined_to_thread(grant), "answer": answer.action}
 
 
 def _approved(
@@ -1476,8 +1573,7 @@ async def research_run(session_id: int) -> ToolResult:
     """
     state = _app()
     cfg = state.config()
-    rdb = state.research_store(cfg)
-    session = research.active_session(rdb, session_id)
+    rdb, session = await _research_session(state, cfg, session_id)
     embedder = await syncing.joined_to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
         await state.removals_done()
@@ -1648,6 +1744,9 @@ def _serve_http(app: ASGIApp, host: str, port: int) -> None:
             access_log=False,
             lifespan="on",
             ws="none",
+            # an unfinished request body would otherwise hold a stop open for good; a cancelled
+            # call that is writing is still waited for (`sync.joined_to_thread`)
+            timeout_graceful_shutdown=SHUTDOWN_GRACE_S,
         )
     )
     # uvicorn shuts down gracefully, then raises the signal again for whoever handled it before;
@@ -1688,8 +1787,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--allowed-host",
         action="append",
         metavar="HOST[:PORT]",
-        help="A Host header to answer to with --http; host:* takes any port. Repeatable; the "
-        f"ones given replace the default ({', '.join(ALLOWED_HOSTS)}).",
+        help="A Host header to answer to with --http; host:* takes any port but needs one in the "
+        "header, which clients leave out on port 80 and 443, so name the bare host too. "
+        f"Repeatable; the ones given replace the default ({', '.join(ALLOWED_HOSTS)}).",
     )
     parser.add_argument(
         "--allowed-origin",

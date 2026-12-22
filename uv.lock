@@ -340,6 +340,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "python-docx" },
     { name = "ruff" },
+    { name = "sse-starlette" },
 ]
 
 [package.metadata]
@@ -374,6 +375,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "python-docx" },
     { name = "ruff" },
+    { name = "sse-starlette" },
 ]
 
 [[package]]
