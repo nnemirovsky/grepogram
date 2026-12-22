@@ -1,4 +1,6 @@
 import asyncio
+import dataclasses
+import json
 import sqlite3
 import threading
 import time
@@ -6,10 +8,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
-from grepogram import cli, db, embed, filters, index, sync, tg, units
+from grepogram import cli, db, embed, filters, index, remote, sync, tg, units
 from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
 from grepogram.index import EmbeddingSpaceMismatch
 from grepogram.models import (
@@ -18,12 +21,14 @@ from grepogram.models import (
     Config,
     Filters,
     MessageRow,
+    ModelsCfg,
     Source,
     SyncReport,
     UnitRow,
     UnitsCfg,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteError
 from grepogram.sync import SyncBudget, SyncLock
 from tests.fakes import FakeClient, make_channel, make_dialog, make_folder, make_user
 from tests.fixtures import chat_ru, tl
@@ -985,3 +990,46 @@ def test_cli_sync_uses_the_query_embedder_and_reembed_the_bulk_one(
     assert "warning" not in second.stderr
     assert loaded == ["bulk"]
     assert _inspect(paths)[1] == 0
+
+
+def _batched_remote(sizes: list[int], answers: int, batch: int) -> embed.OpenAIEmbedder:
+    """A remote embedder whose endpoint stops after ``answers`` requests."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.content)["input"]
+        sizes.append(len(texts))
+        if len(sizes) > answers:
+            return httpx.Response(400)
+        data = [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(texts))]
+        return httpx.Response(200, json={"data": data})
+
+    models = ModelsCfg(
+        embed_provider="openai",
+        embed_endpoint="http://tei:8080/v1",
+        embed_dim=2,
+        embed_batch=batch,
+    )
+    consent = remote.fingerprint("embed", "openai", models.embed_endpoint, models.embed)
+    cfg = Config(models=dataclasses.replace(models, embed_consent=consent))
+    return embed.OpenAIEmbedder(cfg, transport=httpx.MockTransport(answer))
+
+
+def test_slices_split_into_requests_stay_committed_when_one_fails(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    total = db.count_dirty_units(conn)
+    sizes: list[int] = []
+    with pytest.raises(RemoteError, match="400"):
+        index.embed_dirty_units(conn, _batched_remote(sizes, 3, 2), batch=4)
+    assert sizes == [2, 2, 2, 2]  # one whole slice, then the second request of the next fails
+    assert db.count_dirty_units(conn) == total - 4
+
+
+@pytest.mark.parametrize("batch", [2, 1000])
+def test_reembed_probes_with_one_request_of_the_batch_size(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, batch: int
+) -> None:
+    total, _ = db.unit_totals(conn)
+    sizes: list[int] = []
+    index.ensure_embedding_space(conn, _batched_remote(sizes, 1, batch), reembed=True)
+    assert sizes == [min(total, batch, index.EMBED_BATCH)]

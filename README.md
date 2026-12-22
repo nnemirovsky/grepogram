@@ -792,6 +792,7 @@ embed_api_key_env = ""                 # name of the env var holding the key, ne
 embed_auth = "bearer"                  # bearer | api-key
 embed_dim = 0                          # vector width; required for a remote embedder
 embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
+embed_batch = 32                       # texts per remote request; TEI takes 32 by default
 embed_consent = ""                     # written by `grepogram models remote`, never by hand
 query_provider = "same"                # same (the bulk embedder) | local (same model, here)
 local_backend = "torch"                # torch | onnx (CPU; needs the `onnx` extra)
@@ -879,6 +880,7 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.embed_auth`, `models.rerank_auth` | how the key is sent: `bearer` (`Authorization: Bearer`) or `api-key` (an `api-key` header) |
 | `models.embed_dim` | vector width of a remote embedder, required for one; the local model knows its own |
 | `models.embed_send_dimensions` | also send `embed_dim` as `dimensions`, which `text-embedding-3-*` accepts and other models reject |
+| `models.embed_batch` | the most texts sent to a remote embedder in one request. The default, 32, is what a default text-embeddings-inference server accepts (`--max-client-batch-size`); raise it for an endpoint that takes more |
 | `models.embed_consent`, `models.rerank_consent` | the record of your confirmation to use that remote model, written by `grepogram models remote`; do not edit it by hand |
 | `models.query_provider` | what embeds a search query: `same` (the bulk embedder, `embed_provider`) or `local`, a copy of the `embed` model on this machine, so queries never leave it |
 | `models.local_backend` | how that local copy runs: `torch`, or `onnx` (ONNX Runtime on the CPU; `uv sync --extra onnx`) |

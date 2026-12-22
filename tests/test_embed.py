@@ -791,6 +791,7 @@ def test_load_embedder_without_a_width() -> None:
         ("embed_auth", "api-key"),
         ("embed_dim", 3),
         ("embed_send_dimensions", True),
+        ("embed_batch", 8),
         ("embed_consent", ""),
     ],
 )
@@ -952,3 +953,43 @@ def test_onnx_reads_the_cache_first_and_downloads_only_what_it_needs(
         assert embed.OnnxEmbedder("org/model", "").dim == 2
         assert [local for local, _ in asked] == [True, False]
         assert asked[0][1] == ["onnx/*"]
+
+
+def _batched(batch: int) -> Config:
+    return replace(CONFIRMED, models=replace(CONFIRMED.models, embed_batch=batch))
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_splits_a_call_into_requests_of_embed_batch() -> None:
+    endpoint = Endpoint()
+    vectors = endpoint.embedder(_batched(2)).embed(["a", "b", "c", "d", "e"])
+    assert [json.loads(r.content)["input"] for r in endpoint.requests] == [
+        ["a", "b"],
+        ["c", "d"],
+        ["e"],
+    ]
+    first, second = normalize([3.0, 4.0]), normalize([3.0, 5.0])
+    assert vectors == [pytest.approx(v) for v in (first, second, first, second, first)]
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_default_batch_fits_a_default_tei_server() -> None:
+    endpoint = Endpoint()
+    endpoint.embedder().embed([str(i) for i in range(70)])
+    assert [len(json.loads(r.content)["input"]) for r in endpoint.requests] == [32, 32, 6]
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_a_failed_request_fails_the_whole_call() -> None:
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) > 1:
+            return httpx.Response(413)
+        return httpx.Response(200, json={"data": [item(0)]})
+
+    embedder = OpenAIEmbedder(_batched(1), transport=httpx.MockTransport(answer))
+    with pytest.raises(RemoteError, match="413"):
+        embedder.embed(["a", "b", "c"])
+    assert len(requests) == 2

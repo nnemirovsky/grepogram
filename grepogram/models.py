@@ -141,6 +141,8 @@ class ModelsCfg:
     embed_dim: int = 0
     """Vector width of a remote embedder, which is never asked for it; a local one knows."""
     embed_send_dimensions: bool = False
+    embed_batch: int = 32
+    """Most texts in one request to a remote embedder; 32 is what a default TEI server takes."""
     embed_consent: str = ""
     rerank_provider: RerankProvider = "local"
     rerank_endpoint: str = ""

@@ -520,6 +520,17 @@ def test_media_rejects_wrong_types(text: str, key: str, expected: str) -> None:
 
 
 @pytest.mark.parametrize("value", [0, -1])
+def test_embed_batch_rejects_non_positive(value: int) -> None:
+    with pytest.raises(ConfigError, match=r"invalid value for models\.embed_batch: .*positive"):
+        config.loads(f"[models]\nembed_batch = {value}\n")
+
+
+def test_embed_batch_defaults_to_what_tei_takes() -> None:
+    assert config.loads("").models.embed_batch == 32
+    assert config.loads("[models]\nembed_batch = 8\n").models.embed_batch == 8
+
+
+@pytest.mark.parametrize("value", [0, -1])
 def test_media_max_download_mb_rejects_non_positive(value: int) -> None:
     """Downloading nothing is what `enabled = false` says; a zero cap would say it by accident."""
     with pytest.raises(ConfigError, match=r"invalid value for media\.max_download_mb: .*positive"):

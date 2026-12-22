@@ -221,8 +221,9 @@ class OpenAIEmbedder:
     ``models.embed_dim``, so nothing is asked of the endpoint before there is text to embed.
     Raises :class:`ModelUnavailable` for an endpoint that is not confirmed as configured now,
     a missing width or an API key variable that is not set. :meth:`embed` and
-    :meth:`embed_query` raise :class:`~grepogram.remote.RemoteError`. One call is one request:
-    the embedding pass already bounds a call, so a failed request loses no paid sub-batch.
+    :meth:`embed_query` raise :class:`~grepogram.remote.RemoteError`. A call is split into requests
+    of at most ``models.embed_batch`` texts (:attr:`batch`), which servers cap, each with its own
+    retry budget; one that fails fails the whole call.
     """
 
     def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
@@ -236,6 +237,7 @@ class OpenAIEmbedder:
             raise ModelUnavailable("a remote embedding model needs models.embed_dim above 0")
         self.name = models.embed
         self.dim = models.embed_dim
+        self.batch = models.embed_batch
         self._send_dimensions = models.embed_send_dimensions
         self._client = remote.client(
             models.embed_endpoint, models.embed_api_key_env, models.embed_auth, transport
@@ -244,9 +246,11 @@ class OpenAIEmbedder:
         weakref.finalize(self, self._client.close)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        if not texts:
-            return []
-        return self._request(texts, remote.BACKGROUND_BUDGET)
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), self.batch):
+            chunk = texts[start : start + self.batch]
+            vectors += self._request(chunk, remote.BACKGROUND_BUDGET)
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
         return self._request([text], remote.QUERY_BUDGET)[0]
@@ -515,6 +519,7 @@ def embedder_key(cfg: Config) -> Hashable:
         models.embed_auth,
         models.embed_dim,
         models.embed_send_dimensions,
+        models.embed_batch,
         models.embed_consent,
         models.query_provider,
         models.sync_embedder,

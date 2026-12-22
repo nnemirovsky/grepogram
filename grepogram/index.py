@@ -45,7 +45,7 @@ from typing import Protocol
 import sqlite_vec
 
 from grepogram import db
-from grepogram.embed import Embedder, QueryEmbedder
+from grepogram.embed import Embedder, OpenAIEmbedder, QueryEmbedder
 from grepogram.models import ChatRow, Filters, MessageRow
 from grepogram.stem import stem_text
 from grepogram.units import UnitDelta, extracted_line
@@ -363,8 +363,8 @@ def ensure_embedding_space(
 
     A re-embed asks the embedder first and drops nothing unless it answers, so a refused key or a
     dead endpoint (:class:`~grepogram.remote.RemoteError`) leaves the stored vectors alone. The
-    request is as many short texts as one slice of the pass, which an endpoint with a lower limit
-    on inputs per request refuses too.
+    probe is as many short texts as the pass puts in one request (``models.embed_batch`` for a
+    remote embedder), which an endpoint with a lower limit on inputs refuses too.
     """
     check_query_parity(conn, embedder)
     try:
@@ -374,7 +374,8 @@ def ensure_embedding_space(
             raise
     if reembed:
         units, _ = db.unit_totals(conn)
-        embedder.embed([_PROBE_TEXT] * max(1, min(units, EMBED_BATCH)))
+        size = embedder.batch if isinstance(embedder, OpenAIEmbedder) else EMBED_BATCH
+        embedder.embed([_PROBE_TEXT] * max(1, min(units, size, EMBED_BATCH)))
     with db.transaction(conn):
         if reembed:
             db.ensure_vec_table(conn, embedder.dim, drop=True)

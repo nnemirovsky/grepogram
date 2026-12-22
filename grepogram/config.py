@@ -60,6 +60,7 @@ embed_api_key_env = ""                 # name of the env var holding the key, ne
 embed_auth = "bearer"                  # bearer | api-key
 embed_dim = 0                          # vector width; required for a remote embedder
 embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
+embed_batch = 32                       # texts per remote request; TEI takes 32 by default
 embed_consent = ""                     # written by `grepogram models remote`, never by hand
 query_provider = "same"                # same (the bulk embedder) | local (same model, here)
 local_backend = "torch"                # torch | onnx (CPU; needs the `onnx` extra)
@@ -137,7 +138,7 @@ admission_timeout_days = 30            # an unanswered admission request is give
 _SECTIONS = ("telegram", "models", "search", "units", "sync", "media", "research")
 _SOURCE_KEYS = ("folder", "chat", "account", "since", "comments")
 _ACCOUNT_KEYS = ("name", "label")
-_POSITIVE_KEYS = frozenset({"models.max_seq_length", "media.max_download_mb"})
+_POSITIVE_KEYS = frozenset({"models.max_seq_length", "models.embed_batch", "media.max_download_mb"})
 """Integer settings a zero or a negative value is meaningless for, checked after the type."""
 _NON_NEGATIVE_KEYS = frozenset({"research.paid_stars_max"})
 """Integer settings where zero means "never" and only a negative value is meaningless."""
