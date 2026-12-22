@@ -1,8 +1,11 @@
+import contextlib
 import dataclasses
+import io
 import json
 import logging
 import os
 import shlex
+import sqlite3
 import sys
 import threading
 import time
@@ -3502,3 +3505,33 @@ def test_cli_search_embeds_the_query_with_the_query_embedder(
     document = json.loads(result.stdout)
     assert document["hits"] and document["warnings"] == []
     assert sent == []
+
+
+@pytest.mark.parametrize("confirmed_by", ["token", "terminal"])
+def test_research_approve_refuses_a_skip_that_lands_before_the_grant(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, confirmed_by: str
+) -> None:
+    paths = _discovered_home(tmp_home, monkeypatch)
+    token, command = _confirmation(runner.invoke(cli.app, ["research", "approve", "1", "1"]))
+    grant = research.grant
+
+    def skipped_first(rdb: sqlite3.Connection, *args: Any, **kwargs: Any) -> Any:
+        research.skip(rdb, config.load(paths), 1, [1])
+        return grant(rdb, *args, **kwargs)
+
+    monkeypatch.setattr(research, "grant", skipped_first)
+    argv = _argv(command)
+    if confirmed_by == "terminal":
+        argv = ["research", "approve", "1", "1"]
+        monkeypatch.setattr(cli, "_terminal", lambda command: contextlib.nullcontext(io.StringIO()))
+        monkeypatch.setattr(cli, "_ask", lambda tty, question: True)
+
+    refused = runner.invoke(cli.app, argv)
+
+    assert "changed" in refused.stderr, refused.output
+    assert _grants(paths) == []
+    if confirmed_by == "token":
+        fresh, _ = _confirmation(refused)
+        assert fresh != token
+    else:
+        assert refused.exit_code == 1

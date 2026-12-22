@@ -1461,9 +1461,28 @@ async def research_approve(
         return {**to_confirm, "error": refused, "hint": CONFIRM_HINT}
 
     def grant() -> ToolResult:
-        granted = research.grant(
-            rdb, state.conn, cfg, session_id, approval.items, via="confirm", summary=summary
-        )
+        try:
+            granted = research.grant(
+                rdb,
+                state.conn,
+                cfg,
+                session_id,
+                approval.items,
+                via="confirm",
+                summary=summary,
+                token=approval.token,
+            )
+        except research.ApprovalChanged as exc:
+            fresh = research.prepare_approval(rdb, state.conn, cfg, session_id, items)
+            return {
+                **asked,
+                "summary": fresh.summary,
+                "needs_confirmation": True,
+                "confirm": fresh.token,
+                "command": fresh.confirm_command,
+                "error": str(exc),
+                "hint": CONFIRM_HINT,
+            }
         return _approved(rdb, session_id, granted, asked)
 
     return await syncing.joined_to_thread(grant)
@@ -1505,6 +1524,7 @@ async def _elicit_approval(
             approval.items,
             via="elicitation",
             summary=approval.summary,
+            token=approval.token,
         )
         return _approved(rdb, session_id, granted, asked)
 

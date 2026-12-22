@@ -2560,6 +2560,29 @@ async def test_research_approve_refuses_a_wrong_malformed_or_stale_token(
     assert _grants(paths) == []
 
 
+async def test_research_approve_refuses_a_skip_that_lands_after_the_token_check(
+    researching: FakeClient, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A skip leaves the summary as it was, so the grant has to check the token itself."""
+    await _discovered()
+    ctx = FakeContext(capabilities=None)
+    token = (await _approve(ctx, ["1"]))["confirm"]
+    grant = research.grant
+
+    def skipped_first(rdb: sqlite3.Connection, *args: Any, **kwargs: Any) -> Any:
+        research.skip(rdb, tools._app().config(), 1, [1])
+        return grant(rdb, *args, **kwargs)
+
+    monkeypatch.setattr(research, "grant", skipped_first)
+
+    refused = await _approve(ctx, ["1"], confirm=token)
+
+    assert refused["approved"] is False and "changed" in refused["error"]
+    assert refused["needs_confirmation"] is True and refused["confirm"] != token
+    assert refused["summary"].startswith("Research session 1")
+    assert _grants(paths) == []
+
+
 async def test_research_approve_takes_no_token_where_the_user_answers_a_dialog(
     researching: FakeClient, paths: Paths
 ) -> None:

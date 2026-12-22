@@ -149,7 +149,7 @@ paths:
   source that still does not resolve is a warning in the sync report, never only a log line
   (a run limited by `only` — research's — reports the sources it names alone). A
   candidate with no peer id gets no source.
-  `research.approval.grant` validates and writes in one `research.db` transaction; each session action is
+  `research.approval.grant` validates and writes in one `research.db` transaction, the token taken with the summary included (`token=`, `ApprovalChanged`), since a skip leaves the summary as it was; each session action is
   its own grant row, and a paid search pays only after `consume_grant` (one conditional
   `UPDATE`) succeeded, so one approval never pays twice. A global search sends the session's
   question and nothing else: `research.discovery.discover` is its only caller and picks the searches the

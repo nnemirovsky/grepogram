@@ -2403,9 +2403,28 @@ def research_approve(
                     typer.echo("nothing approved")
                     return
                 via = "cli"
-            granted = research.grant(
-                rdb, conn, cfg, session_id, approval.items, via=via, summary=approval.summary
-            )
+            try:
+                granted = research.grant(
+                    rdb,
+                    conn,
+                    cfg,
+                    session_id,
+                    approval.items,
+                    via=via,
+                    summary=approval.summary,
+                    token=approval.token,
+                )
+            except research.ApprovalChanged as exc:
+                if via != "confirm":
+                    raise
+                fresh = research.prepare_approval(rdb, conn, cfg, session_id, items)
+                _needs_confirmation(
+                    fresh.summary,
+                    fresh.token,
+                    fresh.confirm_command,
+                    as_json=as_json,
+                    error=str(exc),
+                )
         except NoTerminal:
             _needs_confirmation(
                 approval.summary, approval.token, approval.confirm_command, as_json=as_json
