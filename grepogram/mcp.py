@@ -24,7 +24,11 @@ front of it: the ``Host`` and ``Origin`` allow lists against DNS rebinding
 
 The tools that talk to Telegram (``sync``, ``dialogs``, ``sources_add``, ``research_discover``,
 ``research_run``), ``research_approve``, which waits for the user's answer, and ``search``, which
-may refresh a stale index first, are coroutines; the offline readers are plain functions. Several
+may refresh a stale index first, are coroutines of their own; the offline tools are plain
+functions that :func:`guarded` runs on a worker thread
+(:func:`grepogram.sync.joined_to_thread`), so no tool body holds up the event loop, the SSE pings
+or another client, and a cancelled call (a client that hung up, a shutdown) never leaves a thread
+writing behind it. Several
 Telegram accounts may be signed in at once: ``sync`` and the refresh inside ``search`` connect
 every one of them (:meth:`AppState.telegrams`) and go on without an account whose session is
 missing or signed out, reporting it with the command that signs it in; ``dialogs`` and
@@ -34,7 +38,9 @@ connection serialises its statements across threads (:class:`grepogram.db.Connec
 models serialise their own calls. Tool calls arrive concurrently, so nothing that one call could
 close under another is shared: every Telegram-using block builds and disconnects its own clients on
 private in-memory copies of the sessions (:func:`grepogram.tg.make_client`), syncs queue on
-``AppState.sync_lock`` instead of failing each other with ``SyncInProgress``, and config changes
+``AppState.sync_lock`` instead of failing each other with ``SyncInProgress``, source removals
+take turns on ``AppState.removal_lock``, which a sync waits on before it starts fetching, and
+config changes
 go through ``AppState.editing_config`` — the process-wide lock plus the cross-process
 :class:`grepogram.config.ConfigLock` — so neither two ``sources_add`` calls nor a CLI command in
 another terminal can overwrite each other's save.
@@ -418,7 +424,8 @@ class AppState:
     injects a fake). ``sync_lock`` lets one sync
     run at a time in this process — the explicit ``sync`` tool and the refresh inside ``search``
     queue behind each other rather than tripping over the cross-process
-    :class:`~grepogram.sync.SyncLock` — and :meth:`editing_config` serialises config changes.
+    :class:`~grepogram.sync.SyncLock` — ``removal_lock`` queues ``sources_remove`` calls, which
+    take that file lock too, and :meth:`editing_config` serialises config changes.
     """
 
     def __init__(
@@ -434,6 +441,8 @@ class AppState:
         self.conn = conn
         self.client_factory = client_factory
         self.sync_lock = asyncio.Lock()
+        self.removal_lock = asyncio.Lock()
+        self.research_running = False
         self._embedder = _ModelCache[Embedder]("embedding model")
         self._query_embedder = _ModelCache[Embedder]("query embedding model")
         self._reranker = _ModelCache[Reranker]("reranker model")
@@ -454,6 +463,13 @@ class AppState:
         if self._research is not None:
             self._research.close()
         self.conn.close()
+
+    async def removals_done(self) -> None:
+        """Wait out a ``sources_remove`` in flight, so the caller does not meet the
+        :class:`~grepogram.sync.SyncLock` it holds. The caller takes that lock before its next
+        ``await``, and a removal that starts after it is refused."""
+        async with self.removal_lock:
+            pass
 
     def config(self) -> Config:
         """The current config: ``config.toml`` as it is now, or the one given when there is no
@@ -689,24 +705,27 @@ def tool_failure(name: str, exc: Exception) -> ToolResult:
     return failure(exc)
 
 
-def guarded[**P](fn: Callable[P, ToolResult]) -> Callable[P, ToolResult]:
-    """Wrap a synchronous tool: stdout silenced, expected failures turned into results."""
+def guarded[**P](fn: Callable[P, ToolResult]) -> Callable[P, Coroutine[Any, Any, ToolResult]]:
+    """Wrap a synchronous tool: run on a worker thread, stdout silenced, expected failures turned
+    into results.
+
+    FastMCP calls a plain function on the event loop, so the body goes through
+    :func:`grepogram.sync.joined_to_thread`: the loop stays free, and a cancelled call returns
+    only once the thread is done, with stdout still redirected and nothing left writing. The
+    signature FastMCP reads is the wrapped function's.
+    """
 
     @functools.wraps(fn)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
-        with stdout_to_stderr:
-            try:
-                return fn(*args, **kwargs)
-            except TOOL_ERRORS as exc:
-                return tool_failure(fn.__name__, exc)
+    async def threaded(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
+        return await syncing.joined_to_thread(functools.partial(fn, *args, **kwargs))
 
-    return wrapper
+    return guarded_async(threaded)
 
 
 def guarded_async[**P](
     fn: Callable[P, Awaitable[ToolResult]],
 ) -> Callable[P, Coroutine[Any, Any, ToolResult]]:
-    """:func:`guarded` for a coroutine tool; the ``async def`` is all that differs."""
+    """:func:`guarded` for a tool that is a coroutine already."""
 
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
@@ -810,6 +829,7 @@ async def _auto_sync(state: AppState, cfg: Config) -> tuple[bool, list[str]]:
             return False, []
         embedder = await asyncio.to_thread(state.embedder)
         async with state.telegrams() as accounts:
+            await state.removals_done()
             report = await syncing.sync_all(
                 accounts.clients,
                 state.conn,
@@ -939,6 +959,7 @@ async def sync(budget_s: int = 45) -> ToolResult:
         return {"error": "no sources are configured", "hint": NO_SOURCES_HINT}
     embedder = await asyncio.to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
+        await state.removals_done()
         report = await syncing.sync_all(
             accounts.clients,
             state.conn,
@@ -1063,8 +1084,13 @@ async def sources_add(
     # the `import:` tag every protection of that history keys on; the CLI refuses the same way
     sourcing.refuse_imported(state.conn, added.dialogs, name)
     dialog = None if added.folder is not None else added.dialogs[0]
-    with state.editing_config() as current:
-        state.save_config(sourcing.with_source(current, added.source, dialog))
+
+    def save() -> None:
+        with state.editing_config() as current:
+            state.save_config(sourcing.with_source(current, added.source, dialog))
+
+    # off the loop: a removal holds the config locks for as long as it deletes
+    await syncing.joined_to_thread(save)
     log.info("source %s added (%s)", added.source.id, added.title)
     return {
         "source": {"id": added.source.id, **asdict(added.source)},
@@ -1075,8 +1101,8 @@ async def sources_add(
     }
 
 
-@guarded
-def sources_remove(target: str) -> ToolResult:
+@guarded_async
+async def sources_remove(target: str) -> ToolResult:
     """Remove a source and delete the messages and index data of the chats no other source
     covers (offline; never leaves a chat on Telegram). `target` is a
     source id from `sources` (`folder:Argentina`, `chat:@name`, `work/chat:@name` for a source
@@ -1096,6 +1122,16 @@ def sources_remove(target: str) -> ToolResult:
     """
     state = _app()
     parsed = sourcing.parse_target(target)
+    async with state.removal_lock:
+        # a run changes sources and syncs at several points between its awaits; a sync takes the
+        # file lock at once, and one that already holds it makes the removal refuse
+        if state.research_running:
+            raise SyncLock(state.paths).busy()
+        return await syncing.joined_to_thread(functools.partial(_remove_source, state, parsed))
+
+
+def _remove_source(state: AppState, parsed: sourcing.Target) -> ToolResult:
+    """``sources_remove`` proper, on a worker thread."""
     with SyncLock(state.paths), state.editing_config() as current:
         removed = sourcing.remove_source(
             current, state.conn, parsed, has_session=sourcing.with_session(state.paths)
@@ -1436,9 +1472,14 @@ async def research_run(session_id: int) -> ToolResult:
     session = research.active_session(rdb, session_id)
     embedder = await asyncio.to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
-        report = await research.run(
-            rdb, state.conn, cfg, state.paths, accounts.clients, session.id, embedder=embedder
-        )
+        await state.removals_done()
+        state.research_running = True
+        try:
+            report = await research.run(
+                rdb, state.conn, cfg, state.paths, accounts.clients, session.id, embedder=embedder
+            )
+        finally:
+            state.research_running = False
     document = research.report_document(report)
     return {
         **document,

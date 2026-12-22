@@ -629,18 +629,21 @@ def skip(
     account stays in it; ``grepogram leave`` leaves). Skipping only narrows, so it needs no
     consent; a later approval can take a skipped candidate back."""
     require_enabled(cfg)
-    session = active_session(rdb, session_id)
-    wanted = list(dict.fromkeys(candidate_ids))
-    for candidate_id in wanted:
-        candidate = research_db.get_candidate(rdb, candidate_id)
-        if candidate is None or candidate.session_id != session.id:
-            raise UnknownCandidate(session.id, candidate_id)
-        if candidate.status not in _SKIPPABLE:
-            raise ResearchError(
-                f"candidate {candidate_id} is {candidate.status}; skipping it would undo nothing",
-                "leave a joined chat with `grepogram leave`, drop a source with `sources rm`",
-            )
+    # checked inside the writing transaction: a run landing between the check and the write
+    # would otherwise have what it just recorded overwritten with `skipped`
     with db.transaction(rdb):
+        session = active_session(rdb, session_id)
+        wanted = list(dict.fromkeys(candidate_ids))
+        for candidate_id in wanted:
+            candidate = research_db.get_candidate(rdb, candidate_id)
+            if candidate is None or candidate.session_id != session.id:
+                raise UnknownCandidate(session.id, candidate_id)
+            if candidate.status not in _SKIPPABLE:
+                raise ResearchError(
+                    f"candidate {candidate_id} is {candidate.status}; "
+                    "skipping it would undo nothing",
+                    "leave a joined chat with `grepogram leave`, drop a source with `sources rm`",
+                )
         for candidate_id in wanted:
             research_db.update_candidate(rdb, candidate_id, status="skipped")
         research_db.void_grants(rdb, session.id, candidate_ids=wanted)

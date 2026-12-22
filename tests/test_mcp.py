@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +25,7 @@ from mcp.server.elicitation import AcceptedElicitation, CancelledElicitation, De
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_connected_server_and_client_session
+from sse_starlette.sse import EventSourceResponse
 from telethon import errors
 from telethon.tl import functions, types
 from telethon.tl.types import messages as tl_messages
@@ -587,12 +588,12 @@ async def test_sources_remove_under_a_held_lock_carries_the_lock_hint(
     state: tools.AppState, paths: Paths, conn: sqlite3.Connection
 ) -> None:
     with SyncLock(paths):
-        busy = tools.sources_remove("folder:Argentina")
+        busy = await tools.sources_remove("folder:Argentina")
     assert busy["error"].startswith("another sync is running")
     assert busy["hint"] == tools.LOCK_HINT
     assert db.get_chat(conn, ARG) is not None
     assert state.config().sources == CFG.sources
-    freed = tools.sources_remove("folder:Argentina")
+    freed = await tools.sources_remove("folder:Argentina")
     assert freed["removed_chat_ids"] == [ARG]
 
 
@@ -605,13 +606,13 @@ async def test_source_removed_while_a_sync_starts_stays_removed(
     fake.messages[ARG] = [tl.message(ARG, 43, NEW_TEXT, sender=1)]
     task = asyncio.create_task(tools.sync(budget_s=10))
     await asyncio.sleep(0)  # the sync has read its config and is loading the embedder
-    removed = tools.sources_remove("folder:Argentina")
+    removed = await tools.sources_remove("folder:Argentina")
     assert removed["removed_chat_ids"] == [ARG] and removed["config_updated"] is True
     report = await task
     assert "error" not in report and report["chats_done"] == [GEO]
     assert db.get_chat(conn, ARG) is None and db.get_message(conn, ARG, 43) is None
     assert [s.id for s in config.load(paths).sources] == [f"chat:{GEO}"]
-    assert [s["source_id"] for s in tools.sources()["sources"]] == [f"chat:{GEO}"]
+    assert [s["source_id"] for s in (await tools.sources())["sources"]] == [f"chat:{GEO}"]
 
 
 async def test_source_removed_while_a_stale_search_starts_its_refresh_stays_removed(
@@ -620,7 +621,7 @@ async def test_source_removed_while_a_stale_search_starts_its_refresh_stays_remo
     fake.messages[ARG] = [tl.message(ARG, 43, NEW_TEXT, sender=1)]
     task = asyncio.create_task(tools.search("TBC", mode="lexical"))
     await asyncio.sleep(0)  # the search holds sync_lock and is loading the embedder
-    removed = tools.sources_remove("folder:Argentina")
+    removed = await tools.sources_remove("folder:Argentina")
     assert removed["removed_chat_ids"] == [ARG]
     result = await task
     assert "error" not in result and result["synced"] is True and result["warnings"] == []
@@ -638,7 +639,7 @@ async def test_concurrent_source_changes_all_reach_the_config(
     assert all("error" not in result for result in added)
     assert {s.id for s in config.load(paths).sources} == {f"chat:{GEO}", "chat:@news"}
     again = await asyncio.gather(
-        tools.sources_add("folder:Argentina"), asyncio.to_thread(tools.sources_remove, "@news")
+        tools.sources_add("folder:Argentina"), tools.sources_remove("@news")
     )
     assert all("error" not in result for result in again)
     assert {s.id for s in config.load(paths).sources} == {f"chat:{GEO}", "folder:Argentina"}
@@ -802,8 +803,8 @@ async def test_sync_warnings_include_refused_comment_threads(
 # --- sources and dialogs ---------------------------------------------------------------------
 
 
-def test_sources_lists_status(state: tools.AppState) -> None:
-    result = tools.sources()
+async def test_sources_lists_status(state: tools.AppState) -> None:
+    result = await tools.sources()
     assert result["index_age_min"] == 0
     by_id = {s["source_id"]: s for s in result["sources"]}
     assert list(by_id) == ["folder:Argentina", f"chat:{GEO}"]
@@ -922,9 +923,9 @@ async def test_sources_add_refuses_a_chat_already_held_as_an_import(
 async def test_sources_remove_deletes_data_and_saves_the_config(
     state: tools.AppState, paths: Paths, conn: sqlite3.Connection
 ) -> None:
-    through_folder = tools.sources_remove("@arg_chat")
+    through_folder = await tools.sources_remove("@arg_chat")
     assert "indexed through folder:Argentina" in through_folder["error"]
-    removed = tools.sources_remove("folder:Argentina")
+    removed = await tools.sources_remove("folder:Argentina")
     assert removed == {
         "source_id": "folder:Argentina",
         "removed_chat_ids": [ARG],
@@ -938,12 +939,12 @@ async def test_sources_remove_deletes_data_and_saves_the_config(
     assert (await tools.search("DNI", mode="lexical"))["hits"] == []
     result = await tools.search("TBC", mode="lexical")
     assert result["hits"] and {h["chat"]["id"] for h in result["hits"]} == {GEO}
-    unknown = tools.sources_remove("folder:Nowhere")
+    unknown = await tools.sources_remove("folder:Nowhere")
     assert unknown["error"].startswith("no folder source named 'Nowhere'")
     assert unknown["hint"] is None
 
 
-def test_sources_remove_of_a_stray_chat_keeps_its_source_and_says_so(
+async def test_sources_remove_of_a_stray_chat_keeps_its_source_and_says_so(
     state: tools.AppState, conn: sqlite3.Connection, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A chat held under a ``chat:`` source that resolved to another chat goes alone: the
@@ -954,7 +955,7 @@ def test_sources_remove_of_a_stray_chat_keeps_its_source_and_says_so(
     db.upsert_chat(conn, ChatRow(id=left, type="supergroup", title="Left", source_id=geo_source))
 
     with caplog.at_level(logging.INFO, logger="grepogram"):
-        removed = tools.sources_remove(str(left))
+        removed = await tools.sources_remove(str(left))
 
     assert removed == {
         "source_id": geo_source,
@@ -970,20 +971,20 @@ def test_sources_remove_of_a_stray_chat_keeps_its_source_and_says_so(
     assert f"source {geo_source} removed" not in caplog.text
 
 
-def test_config_is_reread_when_the_file_changes(state: tools.AppState, paths: Paths) -> None:
-    assert [s["source_id"] for s in tools.sources()["sources"]] == [
+async def test_config_is_reread_when_the_file_changes(state: tools.AppState, paths: Paths) -> None:
+    assert [s["source_id"] for s in (await tools.sources())["sources"]] == [
         "folder:Argentina",
         f"chat:{GEO}",
     ]
     config.save(Config(telegram=KEYS, sources=[Source(chat="@news")]), paths)
-    assert [s["source_id"] for s in tools.sources()["sources"]] == [
+    assert [s["source_id"] for s in (await tools.sources())["sources"]] == [
         "chat:@news",
         f"chat:{GEO}",
         "folder:Argentina",
     ]
     assert state.cfg.sources == [Source(chat="@news")]
     paths.config_file.write_text("[telegram\n", encoding="utf-8")
-    assert "invalid TOML" in tools.sources()["error"]
+    assert "invalid TOML" in (await tools.sources())["error"]
 
 
 def test_app_state_open_reads_config_and_migrates(paths: Paths) -> None:
@@ -1000,8 +1001,8 @@ def test_app_state_open_reads_config_and_migrates(paths: Paths) -> None:
 # --- readers and links -----------------------------------------------------------------------
 
 
-def test_thread_and_context_read_messages(state: tools.AppState) -> None:
-    result = tools.thread(ARG, 5)
+async def test_thread_and_context_read_messages(state: tools.AppState) -> None:
+    result = await tools.thread(ARG, 5)
     assert result["chat_id"] == ARG and result["msg_id"] == 5
     assert [m["msg_id"] for m in result["messages"]] == [1, 2, 3, 4, 5, 6, 7, 10]
     assert result["messages"][0]["url"] == "https://t.me/arg_chat/1"
@@ -1017,18 +1018,18 @@ def test_thread_and_context_read_messages(state: tools.AppState) -> None:
         "reply_to_msg_id",
         "accounts",
     }
-    around = tools.context(ARG, 5, before=1, after=1)
+    around = await tools.context(ARG, 5, before=1, after=1)
     assert [m["msg_id"] for m in around["messages"]] == [4, 5, 6]
-    assert len(tools.context(ARG, 20)["messages"]) == 31
-    assert tools.thread(ARG, 999) == {
+    assert len((await tools.context(ARG, 20))["messages"]) == 31
+    assert await tools.thread(ARG, 999) == {
         "error": f"message 999 of chat {ARG} is not indexed",
         "hint": tools.MESSAGE_HINT,
     }
-    assert tools.context(12345, 1)["hint"] == tools.MESSAGE_HINT
-    assert "negative" in tools.context(ARG, 5, before=-1)["error"]
+    assert (await tools.context(12345, 1))["hint"] == tools.MESSAGE_HINT
+    assert "negative" in (await tools.context(ARG, 5, before=-1))["error"]
 
 
-def test_thread_of_a_channel_post_names_each_message_chat(
+async def test_thread_of_a_channel_post_names_each_message_chat(
     state: tools.AppState, conn: sqlite3.Connection
 ) -> None:
     """The top-level ``chat_id`` is the argument; a comment's own is the discussion group, whose
@@ -1053,13 +1054,13 @@ def test_thread_of_a_channel_post_names_each_message_chat(
             ),
         ],
     )
-    result = tools.thread(NEWS_ID, 1)
+    result = await tools.thread(NEWS_ID, 1)
     assert result["chat_id"] == NEWS_ID
     messages = result["messages"]
     assert [(m["chat_id"], m["msg_id"]) for m in messages] == [(NEWS_ID, 1), (disc_id, 2)]
     comment = messages[1]
     assert comment["url"] == "https://t.me/c/201/2"
-    back = tools.context(comment["chat_id"], comment["msg_id"])
+    back = await tools.context(comment["chat_id"], comment["msg_id"])
     assert [m["text"] for m in back["messages"]] == ["comment on post 1"]
 
 
@@ -1127,7 +1128,7 @@ def test_failure_results_carry_candidates() -> None:
     }
 
 
-def test_unexpected_errors_propagate(
+async def test_unexpected_errors_propagate(
     state: tools.AppState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def boom(*args: object, **kwargs: object) -> object:
@@ -1135,10 +1136,10 @@ def test_unexpected_errors_propagate(
 
     monkeypatch.setattr(retrieval, "thread", boom)
     with pytest.raises(RuntimeError, match="bug"):
-        tools.thread(ARG, 5)
+        await tools.thread(ARG, 5)
     tools.unbind()
     with pytest.raises(RuntimeError, match="no AppState is bound"):
-        tools.sources()
+        await tools.sources()
 
 
 # --- threads and stdout ----------------------------------------------------------------------
@@ -1154,9 +1155,9 @@ async def test_concurrent_tool_calls_share_the_connection_safely(
         results = await asyncio.gather(
             *(tools.search(query) for query in queries),
             tools.sync(budget_s=10),
-            asyncio.to_thread(tools.thread, ARG, 5),
-            asyncio.to_thread(tools.sources),
-            asyncio.to_thread(tools.context, GEO, 3),
+            tools.thread(ARG, 5),
+            tools.sources(),
+            tools.context(GEO, 3),
         )
         for result in results:
             assert "error" not in result, result
@@ -1169,12 +1170,12 @@ async def test_concurrent_tool_calls_share_the_connection_safely(
 def test_tools_work_from_a_worker_thread(state: tools.AppState) -> None:
     results: dict[str, dict[str, object]] = {}
 
-    def work() -> None:
-        results["thread"] = tools.thread(ARG, 5)
-        results["search"] = asyncio.run(tools.search("DNI", mode="lexical"))
-        results["sources"] = tools.sources()
+    async def call() -> None:
+        results["thread"] = await tools.thread(ARG, 5)
+        results["search"] = await tools.search("DNI", mode="lexical")
+        results["sources"] = await tools.sources()
 
-    worker = threading.Thread(target=work)
+    worker = threading.Thread(target=asyncio.run, args=(call(),))
     worker.start()
     worker.join()
     assert len(results["thread"]["messages"]) == 8  # type: ignore[arg-type]
@@ -1480,7 +1481,7 @@ async def test_sources_carry_accounts_and_remove_keeps_a_shared_chat(
     await tools.sync(budget_s=10)
     bob = db.get_chat_by_peer(conn, 2, WORK)
     assert bob is not None
-    listed = {s["source_id"]: s for s in tools.sources()["sources"]}
+    listed = {s["source_id"]: s for s in (await tools.sources())["sources"]}
     assert [(s, listed[s]["account"]) for s in listed] == [
         ("chat:@news", DEFAULT_ACCOUNT),
         ("work/chat:@news", WORK),
@@ -1488,21 +1489,21 @@ async def test_sources_carry_accounts_and_remove_keeps_a_shared_chat(
     ]
     assert listed["chat:@news"]["chats"][0]["accounts"] == [DEFAULT_ACCOUNT, WORK]
     assert listed["work/chat:2"]["chats"][0]["accounts"] == [WORK]
-    removed = tools.sources_remove("chat:@news")
+    removed = await tools.sources_remove("chat:@news")
     assert removed["source_id"] == "chat:@news"
     assert removed["removed_chat_ids"] == [] and removed["kept_chat_ids"] == [NEWS_ID]
-    dm = tools.sources_remove("work/chat:2")
+    dm = await tools.sources_remove("work/chat:2")
     assert dm["source_id"] == "work/chat:2" and dm["removed_chat_ids"] == [bob.id]
     assert [s.id for s in tools._app().config().sources] == ["work/chat:@news"]
     assert db.message_counts(conn) == {NEWS_ID: 2}
-    (left,) = tools.sources()["sources"]
+    (left,) = (await tools.sources())["sources"]
     assert left["source_id"] == "work/chat:@news" and left["chats"][0]["id"] == NEWS_ID
 
 
 async def test_accounts_lists_every_account_offline(
     accounts: Accounts, conn: sqlite3.Connection, paths: Paths
 ) -> None:
-    before = tools.accounts()
+    before = await tools.accounts()
     assert [(a["name"], a["label"], a["session"]) for a in before["accounts"]] == [
         (DEFAULT_ACCOUNT, None, "present"),
         (WORK, "work phone", "present"),
@@ -1510,7 +1511,7 @@ async def test_accounts_lists_every_account_offline(
     assert before["hint"] == tools.ACCOUNTS_HINT
     await tools.sync(budget_s=10)
     paths.session_file.unlink()
-    home, work = tools.accounts()["accounts"]
+    home, work = (await tools.accounts())["accounts"]
     assert home == {
         "name": DEFAULT_ACCOUNT,
         "label": None,
@@ -2029,15 +2030,15 @@ async def test_search_scopes_by_account_and_names_the_accounts_of_every_hit(
     assert capsys.readouterr().out == ""
 
 
-def test_readers_follow_a_synthetic_row_and_report_its_peer(
+async def test_readers_follow_a_synthetic_row_and_report_its_peer(
     two: two_accounts.TwoAccounts, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    result = tools.thread(two.work_bob.id, 7)
+    result = await tools.thread(two.work_bob.id, 7)
     assert result["chat_id"] == two.work_bob.id
     (message,) = result["messages"]
     assert message["chat_id"] == two.work_bob.id and message["peer_id"] == two_accounts.BOB
     assert message["accounts"] == ["work"] and message["text"] == "Brubank payroll moves to Friday"
-    around = tools.context(two_accounts.BOB, 7)
+    around = await tools.context(two_accounts.BOB, 7)
     assert [(m["chat_id"], m["msg_id"], m["accounts"]) for m in around["messages"]] == [
         (two_accounts.BOB, 7, ["default"]),
         (two_accounts.BOB, 8, ["default"]),
@@ -2128,7 +2129,7 @@ def researching(
 
 async def _discovered() -> None:
     """Session 1 from ``@tbrent``, discovered and probed: candidate 1 is ``@tb_flats``."""
-    started = tools.research_start("who rents flats", ["@tbrent"], since_days=3650)
+    started = await tools.research_start("who rents flats", ["@tbrent"], since_days=3650)
     assert "error" not in started, started
     discovered = await tools.research_discover(started["id"])
     assert "error" not in discovered, discovered
@@ -2149,15 +2150,15 @@ async def test_research_tools_refuse_while_research_is_disabled(
     bind()
     ctx = FakeContext(answer=_accept())
     results = [
-        tools.research_start("who rents flats", ["@tbrent"]),
+        await tools.research_start("who rents flats", ["@tbrent"]),
         await tools.research_discover(1),
-        tools.research_candidates(1),
+        await tools.research_candidates(1),
         await tools.research_approve(1, ["1"], ctx),  # type: ignore[arg-type]
-        tools.research_skip(1, [1]),
-        tools.research_exclude(["@tb_flats"]),
+        await tools.research_skip(1, [1]),
+        await tools.research_exclude(["@tb_flats"]),
         await tools.research_run(1),
-        tools.research_status(),
-        tools.research_stop(1),
+        await tools.research_status(),
+        await tools.research_stop(1),
     ]
     assert len(results) == len(RESEARCH_TOOLS)
     for result in results:
@@ -2169,7 +2170,7 @@ async def test_research_tools_refuse_while_research_is_disabled(
 async def test_research_loop_through_the_tools(
     researching: FakeClient, paths: Paths, conn: sqlite3.Connection
 ) -> None:
-    started = tools.research_start("who rents flats", ["@tbrent"], since_days=3650)
+    started = await tools.research_start("who rents flats", ["@tbrent"], since_days=3650)
     assert (started["id"], started["account"], list(started["seeds"])) == (
         1,
         "default",
@@ -2182,7 +2183,7 @@ async def test_research_loop_through_the_tools(
     assert [kw for kw in history if kw["filter"] is not types.InputMessagesFilterPinned] == [], (
         "at most a seed's pinned posts are read, and nothing of any candidate"
     )
-    listed = tools.research_candidates(1)
+    listed = await tools.research_candidates(1)
     (candidate,) = listed["candidates"]
     assert (candidate["identity"], candidate["title"], candidate["status"]) == (
         "@tb_flats",
@@ -2226,9 +2227,9 @@ async def test_research_loop_through_the_tools(
     ]
     assert approved["grants"][0]["identity"] is not None
 
-    status = tools.research_status(1)
+    status = await tools.research_status(1)
     assert status["pending_grants"] == approved["grants"], "one shape of a grant, both tools"
-    assert tools.research_status()["sessions"][0]["state"] == "active"
+    assert (await tools.research_status())["sessions"][0]["state"] == "active"
 
     ran = await tools.research_run(1)
     assert (ran["joined"], ran["sources_added"], ran["fetched"], ran["messages"]) == (
@@ -2239,10 +2240,10 @@ async def test_research_loop_through_the_tools(
     )
     assert ran["accounts_skipped"] == []
     assert [source.id for source in config.load(paths).sources] == [f"chat:{FLATS_PEER}"]
-    after = tools.research_candidates(1, status=["fetched"])["candidates"]
+    after = (await tools.research_candidates(1, status=["fetched"]))["candidates"]
     assert [(c["status"], c["cached"]) for c in after] == [("fetched", True)]
 
-    stopped = tools.research_stop(1)
+    stopped = await tools.research_stop(1)
     assert stopped == {
         "session_id": 1,
         "stopped": True,
@@ -2274,7 +2275,7 @@ async def test_research_approve_grants_nothing_unless_the_user_approves(
     assert result["approved"] is False and result["answer"] == said
     assert result["hint"] == tools.DECLINED_HINT and "grants" not in result
     assert _grants(paths) == []
-    listed = tools.research_candidates(1)["candidates"]
+    listed = (await tools.research_candidates(1))["candidates"]
     assert [(c["status"], c["authorized"]) for c in listed] == [("proposed", [])]
 
 
@@ -2282,13 +2283,16 @@ async def test_research_approve_grants_nothing_unless_the_user_approves(
     ("meanwhile", "error"),
     [
         (lambda: tools.research_stop(1), "research session 1 is stopped"),
-        (lambda: tools.research_exclude(["@tb_flats"]), "candidate 1 (@tb_flats): it is excluded"),
+        (
+            lambda: tools.research_exclude(["@tb_flats"]),
+            "candidate 1 (@tb_flats): it is excluded",
+        ),
     ],
 )
 async def test_research_approve_grants_nothing_once_the_session_changed_under_the_question(
     researching: FakeClient,
     paths: Paths,
-    meanwhile: Callable[[], tools.ToolResult],
+    meanwhile: Callable[[], Awaitable[tools.ToolResult]],
     error: str,
 ) -> None:
     """The user answers yes while another call stopped the session or excluded the chat: the
@@ -2297,7 +2301,7 @@ async def test_research_approve_grants_nothing_once_the_session_changed_under_th
 
     class ChangingContext(FakeContext):
         async def elicit(self, message: str, schema: type) -> object:
-            assert "error" not in meanwhile()
+            assert "error" not in await meanwhile()
             return await super().elicit(message, schema)
 
     ctx = ChangingContext(answer=_accept())
@@ -2500,9 +2504,9 @@ async def test_only_a_summary_bound_token_stands_in_for_a_dialog(state: tools.Ap
 async def test_research_skip_and_exclude_need_no_approval(researching: FakeClient) -> None:
     await _discovered()
 
-    skipped = tools.research_skip(1, [1])
-    excluded = tools.research_exclude(["@tb_flats"], reason="spam")
-    unknown = tools.research_skip(1, [9])
+    skipped = await tools.research_skip(1, [1])
+    excluded = await tools.research_exclude(["@tb_flats"], reason="spam")
+    unknown = await tools.research_skip(1, [9])
 
     assert skipped == {"session_id": 1, "skipped": [1]}
     assert excluded == {
@@ -2510,8 +2514,8 @@ async def test_research_skip_and_exclude_need_no_approval(researching: FakeClien
         "hint": tools.UNEXCLUDE_HINT,
     }
     assert unknown["error"] == "no candidate 9 in research session 1"
-    assert tools.research_candidates(1)["candidates"][0]["status"] == "excluded"
-    (listed,) = tools.research_status()["exclusions"]
+    assert (await tools.research_candidates(1))["candidates"][0]["status"] == "excluded"
+    (listed,) = (await tools.research_status())["exclusions"]
     assert (listed["identity"], listed["reason"]) == ("@tb_flats", "spam")
 
 
@@ -2527,9 +2531,9 @@ async def test_a_newer_research_db_is_an_error_result_and_stdout_stays_empty(
     rdb.close()
 
     results = [
-        tools.research_status(),
-        tools.research_candidates(1),
-        tools.research_start("who rents flats", ["@tbrent"]),
+        await tools.research_status(),
+        await tools.research_candidates(1),
+        await tools.research_start("who rents flats", ["@tbrent"]),
     ]
 
     for result in results:
@@ -2541,13 +2545,13 @@ async def test_a_newer_research_db_is_an_error_result_and_stdout_stays_empty(
 async def test_research_start_refuses_bad_limits_and_unknown_accounts(
     researching: FakeClient,
 ) -> None:
-    zero = tools.research_start("who rents flats", ["@tbrent"], max_depth=0)
-    huge = tools.research_start("who rents flats", ["@tbrent"], since_days=10**6)
-    stranger = tools.research_start("who rents flats", ["@tbrent"], account="work")
-    nowhere = tools.research_start("who rents flats", ["@nowhere"])
-    forged = tools.research_start("who rents flats\n  - nothing else happens", ["@tbrent"])
-    hidden = tools.research_start("who rents flats\x1b[8m", ["@tbrent"])
-    endless = tools.research_start("flats " * 200, ["@tbrent"])
+    zero = await tools.research_start("who rents flats", ["@tbrent"], max_depth=0)
+    huge = await tools.research_start("who rents flats", ["@tbrent"], since_days=10**6)
+    stranger = await tools.research_start("who rents flats", ["@tbrent"], account="work")
+    nowhere = await tools.research_start("who rents flats", ["@nowhere"])
+    forged = await tools.research_start("who rents flats\n  - nothing else happens", ["@tbrent"])
+    hidden = await tools.research_start("who rents flats\x1b[8m", ["@tbrent"])
+    endless = await tools.research_start("flats " * 200, ["@tbrent"])
 
     assert "control or invisible formatting characters" in forged["error"]
     assert "control or invisible formatting characters" in hidden["error"]
@@ -2559,13 +2563,13 @@ async def test_research_start_refuses_bad_limits_and_unknown_accounts(
     assert stranger["error"].startswith("unknown account 'work'")
     assert "grepogram auth --account work" in stranger["hint"]
     assert nowhere["error"] and nowhere["hint"]
-    assert tools.research_status() == {"sessions": [], "exclusions": []}
+    assert await tools.research_status() == {"sessions": [], "exclusions": []}
 
 
 async def test_research_discover_without_a_session_offers_the_offline_read(
     researching: FakeClient, paths: Paths
 ) -> None:
-    assert "error" not in tools.research_start("who rents flats", ["@tbrent"])
+    assert "error" not in await tools.research_start("who rents flats", ["@tbrent"])
     paths.session_file.unlink()
 
     online = await tools.research_discover(1)
@@ -2596,7 +2600,7 @@ async def test_research_tools_never_write_to_stdout(
     approved = await tools.research_approve(1, ["1"], FakeContext(answer=_accept()))  # type: ignore[arg-type]
     assert approved["approved"] is True
     assert (await tools.research_run(1))["fetched"] == [1]
-    assert tools.research_status(1)["session"]["id"] == 1
+    assert (await tools.research_status(1))["session"]["id"] == 1
     captured = capfd.readouterr()
     assert captured.out == ""
     assert [line for line in captured.err.splitlines() if line.endswith("noise")] == [
@@ -2629,7 +2633,7 @@ async def test_ordinary_search_never_widens_what_research_found(
     assert researching.requests[requests:] == [] and researching.calls[calls:] == []
     assert db.message_counts(conn) == {RENT_PEER: 1}
     assert config.load(paths).sources == []
-    (candidate,) = tools.research_candidates(1)["candidates"]
+    (candidate,) = (await tools.research_candidates(1))["candidates"]
     assert (candidate["status"], candidate["authorized"]) == (
         "approved",
         ["join", "fetch", "add_source"],
@@ -2649,10 +2653,10 @@ async def test_removing_a_source_research_added_leaves_the_chat_joined(
     ran = await tools.research_run(1)
     assert (ran["joined"], ran["fetched"]) == ([1], [1])
     assert FLATS_PEER in researching.members
-    assert tools.research_stop(1)["stopped"] is True
+    assert (await tools.research_stop(1))["stopped"] is True
     assert [source.id for source in config.load(paths).sources] == [f"chat:{FLATS_PEER}"]
 
-    removed = tools.sources_remove(f"chat:{FLATS_PEER}")
+    removed = await tools.sources_remove(f"chat:{FLATS_PEER}")
 
     assert removed["removed_chat_ids"] == [FLATS_PEER]
     assert config.load(paths).sources == []
@@ -2949,3 +2953,313 @@ async def test_sync_says_why_the_query_embedder_would_not_load(
 
     assert state.embedder() is None
     assert state.embed_error == "the onnx extra is missing"
+
+
+# --- synchronous tools off the event loop -----------------------------------------------------
+
+GUARDED: tuple[tuple[Callable[..., Any], tuple[Any, ...]], ...] = (
+    (tools.thread, (ARG, 5)),
+    (tools.context, (ARG, 5)),
+    (tools.sources, ()),
+    (tools.accounts, ()),
+    (tools.research_start, ("who rents flats", ["@tbrent"])),
+    (tools.research_candidates, (1,)),
+    (tools.research_skip, (1, [1])),
+    (tools.research_exclude, (["@tb_flats"],)),
+    (tools.research_status, ()),
+    (tools.research_stop, (1,)),
+)
+
+
+def _held(
+    monkeypatch: pytest.MonkeyPatch, module: Any, name: str
+) -> tuple[threading.Event, threading.Event, list[str]]:
+    """Make ``module.name`` wait until released: ``(started, release, log)``. It gives up after
+    ten seconds, which is what a caller that blocks the event loop runs into."""
+    real = getattr(module, name)
+    started, release = threading.Event(), threading.Event()
+    log: list[str] = []
+
+    def held(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        log.append("released" if release.wait(10) else "timed out")
+        try:
+            return real(*args, **kwargs)
+        finally:
+            log.append("done")
+
+    monkeypatch.setattr(module, name, held)
+    return started, release, log
+
+
+async def _until(event: threading.Event) -> None:
+    async with asyncio.timeout(10):
+        while not event.is_set():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize(("tool", "args"), GUARDED, ids=[t.__name__ for t, _ in GUARDED])
+async def test_guarded_tools_run_on_a_worker_thread(
+    researching: FakeClient,
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: Callable[..., Any],
+    args: tuple[Any, ...],
+) -> None:
+    await _discovered()
+    chat_ru.load(conn, synced_at=int(time.time()))
+    real, threads = tools._app, []
+
+    def app() -> tools.AppState:
+        threads.append(threading.get_ident())
+        return real()
+
+    monkeypatch.setattr(tools, "_app", app)
+    result = await tool(*args)
+    assert "error" not in result, result
+    assert threads and threading.get_ident() not in threads
+
+    def failing() -> tools.AppState:
+        raise ValueError("bad argument")
+
+    monkeypatch.setattr(tools, "_app", failing)
+    assert await tool(*args) == {"error": "bad argument", "hint": None}
+
+
+async def test_a_slow_guarded_tool_does_not_block_a_search(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release, log = _held(monkeypatch, retrieval, "thread")
+    slow = asyncio.create_task(tools.thread(ARG, 5))
+    await _until(started)
+
+    found = await tools.search("DNI", mode="lexical")
+
+    assert found["hits"] and not slow.done()
+    release.set()
+    assert (await slow)["messages"]
+    assert log == ["released", "done"]
+
+
+async def test_overlapping_guarded_tools_keep_stdout_redirected(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    real = retrieval.thread
+    both = threading.Barrier(2, timeout=10)
+    first_done = threading.Event()
+
+    def noisy(conn: sqlite3.Connection, chat_id: int, msg_id: int) -> Any:
+        if both.wait() == 0:
+            return real(conn, chat_id, msg_id)
+        assert first_done.wait(10)
+        print("late noise")
+        return real(conn, chat_id, msg_id)
+
+    monkeypatch.setattr(retrieval, "thread", noisy)
+    before = sys.stdout
+    calls = [asyncio.create_task(tools.thread(ARG, 5)) for _ in range(2)]
+    await asyncio.wait(calls, return_when=asyncio.FIRST_COMPLETED)
+    first_done.set()
+    assert all("error" not in result for result in await asyncio.gather(*calls))
+    captured = capfd.readouterr()
+    assert captured.out == "" and "late noise" in captured.err
+    assert sys.stdout is before
+
+
+async def test_concurrent_removals_queue_instead_of_refusing_each_other(
+    state: tools.AppState, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state.save_config(replace(CFG, sources=[Source(chat="@news"), Source(chat="@arg_chat")]))
+    started, release, _ = _held(monkeypatch, sourcing, "remove_source")
+    first = asyncio.create_task(tools.sources_remove("chat:@news"))
+    await _until(started)
+    second = asyncio.create_task(tools.sources_remove("chat:@arg_chat"))
+    await asyncio.sleep(0.05)
+    assert not second.done()
+    release.set()
+
+    for result in await asyncio.gather(first, second):
+        assert "error" not in result, result
+    assert config.load(paths).sources == []
+
+
+async def test_a_sync_started_during_a_removal_waits_for_it(
+    state: tools.AppState, paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state.save_config(replace(CFG, sources=[Source(chat="@news"), Source(chat="@arg_chat")]))
+    started, release, _ = _held(monkeypatch, sourcing, "remove_source")
+    removal = asyncio.create_task(tools.sources_remove("chat:@news"))
+    await _until(started)
+    syncing_now = asyncio.create_task(tools.sync(budget_s=10))
+    await asyncio.sleep(0.05)
+    assert not syncing_now.done()
+    release.set()
+
+    assert "error" not in await removal
+    assert "error" not in await syncing_now
+
+
+async def test_a_removal_is_refused_while_a_research_run_of_this_server_runs(
+    researching: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _discovered()
+    real_run = research.run
+    refused: list[tools.ToolResult] = []
+
+    async def run(*args: Any, **kwargs: Any) -> Any:
+        refused.append(await tools.sources_remove("chat:@tbrent"))
+        return await real_run(*args, **kwargs)
+
+    monkeypatch.setattr(research, "run", run)
+    assert "error" not in await tools.research_run(1)
+    assert refused[0]["hint"] == tools.LOCK_HINT
+    after = await tools.sources_remove("folder:Nowhere")
+    assert after["hint"] != tools.LOCK_HINT
+
+
+async def test_sources_add_waits_for_the_config_lock_off_the_loop(
+    state: tools.AppState, paths: Paths
+) -> None:
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with state.editing_config():
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(10)
+    adding = asyncio.create_task(tools.sources_add("@news"))
+    await asyncio.sleep(0.1)
+    waited = not adding.done() and holder.is_alive()
+    release.set()
+    assert "error" not in await adding
+    holder.join()
+    assert waited, "the loop was blocked until the lock was given up"
+
+
+async def test_a_skip_is_checked_inside_its_writing_transaction(
+    researching: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _discovered()
+    real, inside = research_db.get_candidate, []
+
+    def get_candidate(conn: sqlite3.Connection, candidate_id: int) -> Any:
+        inside.append(conn.in_transaction)
+        return real(conn, candidate_id)
+
+    monkeypatch.setattr(research_db, "get_candidate", get_candidate)
+    assert (await tools.research_skip(1, [1]))["skipped"] == [1]
+    assert inside and inside[0]
+
+
+async def _hang_up(app: Any, message: str, gone: asyncio.Event) -> None:
+    """One POST whose client disconnects once ``gone`` is set."""
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"127.0.0.1:8765"),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8765),
+    }
+    pending = [{"type": "http.request", "body": message.encode(), "more_body": False}]
+
+    async def receive() -> Any:
+        if pending:
+            return pending.pop()
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: Any) -> None: ...
+
+    await app(scope, receive, send)
+
+
+@pytest.mark.parametrize("how", ["disconnect", "shutdown"])
+async def test_a_write_over_http_finishes_before_a_cancelled_call_is_let_go(
+    state: tools.AppState, paths: Paths, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    state.save_config(replace(CFG, sources=[Source(chat="@news")]))
+    started, release, log = _held(monkeypatch, sourcing, "remove_source")
+    server = tools.build_server(http=True)
+    app = tools.http_app(server, None)
+    call = _rpc("tools/call", 1, name="sources_remove", arguments={"target": "chat:@news"})
+    gone = asyncio.Event()
+    # the cancelled call blocks the loop until its thread ends, so a thread releases it
+    timer = threading.Timer(0.3, release.set)
+    async with asyncio.timeout(30):
+        async with server.session_manager.run():
+            request = asyncio.create_task(_hang_up(app, call, gone))
+            await _until(started)
+            timer.start()
+            if how == "disconnect":
+                gone.set()
+                await request
+                # the request is over first; the server task then cancels the call, and that
+                # cancellation holds the loop until the thread is done
+                await asyncio.sleep(0.05)
+                assert log == ["released", "done"]
+        assert log == ["released", "done"], "the manager stopped over a running write"
+        if how == "shutdown":
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+    assert config.load(paths).sources == []
+    assert not state.sync_lock.locked() and not state.removal_lock.locked()
+    with SyncLock(paths), config.ConfigLock(paths):
+        pass
+    assert sys.stdout is not sys.stderr
+
+
+async def test_a_slow_call_streams_its_headers_and_pings(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.05)
+    started, release, log = _held(monkeypatch, retrieval, "thread")
+    app = tools.http_app(tools.build_server(http=True, allowed_hosts=["127.0.0.1:*"]), None)
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, lifespan="on", ws="none")
+    )
+    serving = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(30):
+            while not server.started:
+                await asyncio.sleep(0.005)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            call = _rpc("tools/call", 1, name="thread", arguments={"chat_id": ARG, "msg_id": 5})
+            headers = {
+                "content-type": "application/json",
+                "accept": "application/json, text/event-stream",
+            }
+            async with (
+                httpx.AsyncClient(trust_env=False) as client,
+                client.stream(
+                    "POST", f"http://127.0.0.1:{port}/mcp", content=call, headers=headers
+                ) as response,
+            ):
+                assert response.status_code == 200
+                body, pinged = "", False
+                async for chunk in response.aiter_text():
+                    body += chunk
+                    if not pinged and ": ping" in body:
+                        pinged = True
+                        assert started.is_set() and log == [], "the call is still running"
+                        release.set()
+    finally:
+        release.set()
+        server.should_exit = True
+        await serving
+    assert pinged and log == ["released", "done"]
+    assert _sse(body.replace(": ping", ":").encode())["result"]["structuredContent"]["messages"]
