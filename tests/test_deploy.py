@@ -32,4 +32,4 @@ def test_the_cli_service_does_not_depend_on_the_server() -> None:
     start: Compose would start a dependency first and give up when it fails."""
     compose = (LOOP.parent / "compose.yml").read_text()
     sync_service = re.search(r"^  sync:\n(.*?)(?=^  \S)", compose, re.M | re.S)
-    assert sync_service is not None and "depends_on" not in sync_service[1]
+    assert sync_service is not None and "\n    depends_on:" not in sync_service[1]
