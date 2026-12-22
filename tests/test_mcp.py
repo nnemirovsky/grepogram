@@ -11,10 +11,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from mcp import types as mcp_types
 from mcp.server.elicitation import AcceptedElicitation, CancelledElicitation, DeclinedElicitation
@@ -31,7 +33,7 @@ from grepogram import rerank as reranking
 from grepogram import search as retrieval
 from grepogram import sources as sourcing
 from grepogram import sync as syncing
-from grepogram.embed import FakeEmbedder, ModelUnavailable
+from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
 from grepogram.filters import InvalidDate, UnknownChat
 from grepogram.models import (
     DEFAULT_ACCOUNT,
@@ -40,25 +42,32 @@ from grepogram.models import (
     ChatRow,
     Config,
     MessageRow,
+    ModelsCfg,
     ResearchCfg,
     Source,
     SyncReport,
     TelegramCfg,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteAuthError, RemoteError
 from grepogram.rerank import FakeReranker
 from grepogram.search import UnknownMessage
 from grepogram.sources import AmbiguousTarget
 from grepogram.sync import SyncInProgress, SyncLock
 from grepogram.tg import AuthRequired, SessionError, SessionMissing
 from tests.fakes import (
+    DyingEndpoint,
+    FailingEmbedder,
     FakeClient,
     FakeWorld,
+    RefusingReranker,
     make_channel,
     make_dialog,
     make_folder,
     make_user,
     no_discussion,
+    openai_embedder,
+    with_consent,
 )
 from tests.fixtures import chat_ru, tl, two_accounts
 
@@ -2365,3 +2374,292 @@ async def test_removing_a_source_research_added_leaves_the_chat_joined(
     leaving = (functions.channels.LeaveChannelRequest, functions.messages.DeleteChatUserRequest)
     assert [r for r in researching.requests if isinstance(r, leaving)] == []
     assert FLATS_PEER in researching.members, "the account is still in the chat"
+
+
+# --- models follow the config ----------------------------------------------------------------
+
+
+def test_state_reloads_a_remote_embedder_when_its_settings_change(
+    bind: Callable[..., tools.AppState], paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    state = bind()
+    models = replace(
+        CFG.models,
+        embed="text-embedding-test",
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/v1",
+        embed_api_key_env="GREPOGRAM_TEST_KEY",
+        embed_dim=2,
+    )
+    consent = with_consent(replace(CFG, models=models), "embed").models.embed_consent
+
+    def saved(**changes: Any) -> Config:
+        state.save_config(replace(CFG, models=replace(models, **changes)))
+        return state.config()
+
+    with pytest.raises(ModelUnavailable, match="models remote --embed"):
+        state.load_embedder(saved())
+    assert state.embedder() is None
+
+    confirmed = state.load_embedder(saved(embed_consent=consent))
+    assert confirmed.name == "text-embedding-test"
+    assert state.embed_error is None
+    assert state.load_embedder(state.config()) is confirmed
+
+    with pytest.raises(ModelUnavailable, match="models remote --embed"):
+        state.load_embedder(saved())
+    assert state.embed_error is not None
+
+    with pytest.raises(ModelUnavailable, match="models.embed_api_key_env"):
+        state.load_embedder(saved(embed_consent=consent, embed_api_key_env="GREPOGRAM_UNSET_KEY"))
+    assert state.load_embedder(saved(embed_consent=consent)).name == "text-embedding-test"
+
+
+def test_state_keeps_a_failed_load_until_the_settings_change(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads: list[str] = []
+
+    def offline(cfg: Config) -> FakeReranker:
+        loads.append(cfg.models.rerank)
+        raise ModelUnavailable("torch is not installed")
+
+    monkeypatch.setattr(reranking, "load_reranker", offline)
+    cfg = state.config()
+    other = replace(cfg, models=replace(cfg.models, rerank="another"))
+    for current in (cfg, cfg, other, other):
+        with pytest.raises(ModelUnavailable):
+            state.load_reranker(current)
+    assert loads == [cfg.models.rerank, "another"]
+
+
+def test_state_gives_each_side_its_own_embedder(
+    bind: Callable[..., tools.AppState], paths: Paths
+) -> None:
+    state = bind()
+
+    def saved(**changes: Any) -> Config:
+        state.save_config(replace(CFG, models=replace(CFG.models, **changes)))
+        return state.config()
+
+    same = saved()
+    assert state.load_query_embedder(same) is state.load_embedder(same)
+    assert state.embedder() is state.load_embedder(same)
+
+    split = saved(query_provider="local", local_backend="onnx")
+    query = state.load_query_embedder(split)
+    assert isinstance(query, embed.QueryEmbedder)
+    assert state.load_query_embedder(split) is query
+    assert state.embedder() is state.load_embedder(split)
+
+    saved(query_provider="local", local_backend="onnx", sync_embedder="query")
+    assert state.embedder() is query
+
+
+# --- a failing remote embedder ----------------------------------------------------------------
+
+
+def _vectors(conn: sqlite3.Connection) -> None:
+    index.ensure_embedding_space(conn, FakeEmbedder())
+    index.embed_dirty_units(conn, FakeEmbedder())
+
+
+def _dead_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The configured embedder is a remote one whose endpoint answers nothing."""
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: openai_embedder(DyingEndpoint(), 32))
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+
+async def test_search_over_a_failing_endpoint_returns_hits_and_a_warning(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _vectors(conn)
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+    monkeypatch.setattr(reranking, "load_reranker", lambda cfg: RefusingReranker())
+
+    result = await tools.search("DNI")
+
+    assert "error" not in result and result["hits"]
+    assert [warning.split(":")[0] for warning in result["warnings"]] == [
+        "dense search unavailable",
+        "reranking unavailable",
+    ]
+
+
+async def test_an_auto_sync_whose_embedding_fails_still_answers(
+    stale: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _vectors(conn)
+    conn.execute("UPDATE units SET dirty = 1 WHERE id = (SELECT max(id) FROM units)")
+    pending = db.count_dirty_units(conn)
+    _dead_endpoint(monkeypatch)
+
+    result = await tools.search("DNI", rerank=False)
+
+    assert result["hits"] and result["synced"] is True
+    assert result["warnings"][0].startswith("auto-sync: embedding stopped: tei")
+    assert result["warnings"][-1].startswith("dense search unavailable: tei")
+    assert db.count_dirty_units(conn) >= pending
+    assert not conn.in_transaction
+
+
+async def test_the_sync_tool_reports_a_failing_endpoint_as_a_warning(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _dead_endpoint(monkeypatch)
+
+    result = await tools.sync()
+
+    assert "error" not in result
+    assert any(w.startswith("embedding stopped: tei") for w in result["warnings"])
+    assert db.count_dirty_units(conn) > 0
+
+
+def test_a_remote_error_that_reaches_a_tool_is_a_result_with_a_hint() -> None:
+    error = RemoteAuthError("api.example.com", 401, "the key was refused")
+
+    assert RemoteError in tools.TOOL_ERRORS and RemoteError in tools.AUTO_SYNC_ERRORS
+    assert tools.tool_failure("search", error) == {"error": str(error), "hint": error.hint}
+
+
+def test_a_key_pasted_as_the_variable_name_stays_out_of_results_and_the_log(
+    bind: Callable[..., tools.AppState],
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    caplog.set_level("DEBUG")
+    chat_ru.load(conn, synced_at=int(time.time()))
+    conn.execute("UPDATE units SET dirty = 0")
+    state = bind()
+    models = replace(
+        CFG.models,
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/v1",
+        embed_api_key_env="SECRET123abc",
+        embed_dim=FAKE_DIM,
+    )
+    state.save_config(with_consent(replace(CFG, models=models), "embed"))
+
+    assert state.embedder() is None
+    assert state.embed_error is not None and "models.embed_api_key_env" in state.embed_error
+    assert "SECRET123abc" not in state.embed_error + caplog.text
+
+
+async def test_search_embeds_the_query_with_the_query_embedder(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = _split_models(monkeypatch)
+    _vectors(conn)
+    state.save_config(replace(CFG, models=_confirmed_split()))
+
+    result = await tools.search("Recoleta", rerank=False)
+
+    assert result["hits"] and result["warnings"] == []
+    assert sent == []
+
+
+def _confirmed_split(**changes: Any) -> ModelsCfg:
+    """A confirmed remote bulk embedder beside a local query copy."""
+    models = replace(
+        CFG.models,
+        embed="fake",
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/v1",
+        embed_api_key_env="GREPOGRAM_TEST_KEY",
+        embed_dim=FakeEmbedder().dim,
+        query_provider="local",
+        **changes,
+    )
+    return with_consent(replace(CFG, models=models), "embed").models
+
+
+def _split_models(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(
+        embed,
+        "load_embedder",
+        lambda c: embed.OpenAIEmbedder(c, transport=httpx.MockTransport(handle)),
+    )
+    return sent
+
+
+def test_state_drops_the_bulk_embedder_once_it_would_get_more(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = _split_models(monkeypatch)
+    state = bind()
+    models = _confirmed_split()
+    state.save_config(replace(CFG, models=models))
+    state.load_embedder(state.config())
+
+    state.save_config(replace(CFG, models=replace(models, query_provider="same")))
+
+    with pytest.raises(ModelUnavailable, match="models remote --embed"):
+        state.load_query_embedder(state.config())
+    assert sent == []
+
+
+def test_state_reloads_the_reranker_once_it_is_confirmed(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    state = bind()
+    models = replace(
+        CFG.models,
+        rerank_provider="cohere",
+        rerank_endpoint="https://api.example.com/v2",
+        rerank_api_key_env="GREPOGRAM_TEST_KEY",
+    )
+    state.save_config(replace(CFG, models=models))
+    with pytest.raises(ModelUnavailable, match="models remote --rerank"):
+        state.load_reranker(state.config())
+
+    state.save_config(with_consent(replace(CFG, models=models), "rerank"))
+
+    assert state.load_reranker(state.config()).name == models.rerank
+
+
+def test_state_loads_the_query_embedder_again_for_another_onnx_file(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads: list[str] = []
+
+    def load(cfg: Config) -> embed.Embedder:
+        loads.append(cfg.models.onnx_file)
+        return FakeEmbedder()
+
+    monkeypatch.setattr(embed, "load_query_embedder", load)
+    state = bind()
+    models = replace(CFG.models, query_provider="local", local_backend="onnx")
+    for name in ("a.onnx", "a.onnx", "b.onnx"):
+        state.load_query_embedder(replace(CFG, models=replace(models, onnx_file=name)))
+
+    assert loads == ["a.onnx", "b.onnx"]
+
+
+async def test_sync_says_why_the_query_embedder_would_not_load(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(cfg: Config) -> embed.Embedder:
+        raise ModelUnavailable("the onnx extra is missing")
+
+    monkeypatch.setattr(embed, "load_query_embedder", missing)
+    state = bind()
+    models = replace(
+        CFG.models, query_provider="local", local_backend="onnx", sync_embedder="query"
+    )
+    state.save_config(replace(CFG, models=models))
+
+    assert state.embedder() is None
+    assert state.embed_error == "the onnx extra is missing"

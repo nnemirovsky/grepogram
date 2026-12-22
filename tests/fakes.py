@@ -9,22 +9,130 @@ import asyncio
 import copy
 import datetime as dt
 import inspect
+import json
+import sqlite3
 import zlib
-from collections.abc import AsyncIterator, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 from telethon import errors, utils
 from telethon.tl import custom, functions, types
 from telethon.tl.types import chatlists as tl_chatlists
 from telethon.tl.types import contacts as tl_contacts
 from telethon.tl.types import messages as tl_messages
 
-from grepogram.models import DEFAULT_ACCOUNT
+from grepogram import db, remote
+from grepogram.embed import FAKE_DIM, FakeEmbedder, OpenAIEmbedder
+from grepogram.models import DEFAULT_ACCOUNT, Config, ModelsCfg
+from grepogram.remote import RemoteError, RemoteKind
+from grepogram.rerank import FakeReranker
 from tests.fixtures import tl
 
 FAR_FUTURE = dt.datetime(2100, 1, 1, tzinfo=dt.UTC)
+
+
+def with_consent(cfg: Config, kind: RemoteKind) -> Config:
+    """``cfg`` with the consent ``grepogram models remote --<kind>`` would write."""
+    value = remote.consent_value(cfg, kind)
+    if kind == "embed":
+        return replace(cfg, models=replace(cfg.models, embed_consent=value))
+    if kind == "rerank":
+        return replace(cfg, models=replace(cfg.models, rerank_consent=value))
+    return replace(cfg, media=replace(cfg.media, ocr_consent=value))
+
+
+def like_the_fake(texts: list[str]) -> list[list[float]]:
+    """The vectors :class:`~grepogram.embed.FakeEmbedder` would store, a featureless text made
+    non-zero."""
+    return [v if any(v) else [1.0, *v[1:]] for v in FakeEmbedder().embed(texts)]
+
+
+def inputs_of(request: httpx.Request) -> list[str]:
+    texts = json.loads(request.content)["input"]
+    assert isinstance(texts, list)
+    return texts
+
+
+def vectors_answer(vectors: list[list[float]]) -> httpx.Response:
+    data = [{"index": i, "embedding": v} for i, v in enumerate(vectors)]
+    # dumped here, so that a test can answer with NaN, which httpx refuses to encode
+    return httpx.Response(200, content=json.dumps({"data": data}))
+
+
+def openai_embedder(
+    handle: Callable[[httpx.Request], httpx.Response], batch: int = 8, **models: object
+) -> OpenAIEmbedder:
+    """A confirmed remote embedder of the fake's space, its requests answered by ``handle``."""
+    built = ModelsCfg(
+        embed="fake",
+        embed_provider="openai",
+        embed_endpoint="http://tei:8080/v1",
+        embed_dim=FAKE_DIM,
+        embed_batch=batch,
+    )
+    cfg = Config(models=replace(built, **models))  # type: ignore[arg-type]
+    return OpenAIEmbedder(with_consent(cfg, "embed"), transport=httpx.MockTransport(handle))
+
+
+class DyingEndpoint:
+    """A remote embeddings endpoint that answers ``answers`` requests and then fails each one
+    with ``failure``, a status or a transport error."""
+
+    def __init__(self, answers: int = 0, failure: int | type[httpx.RequestError] = 503) -> None:
+        self.answers = answers
+        self.failure = failure
+        self.requests: list[int] = []
+        """How many texts each request held."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        texts = inputs_of(request)
+        self.requests.append(len(texts))
+        if len(self.requests) <= self.answers:
+            return vectors_answer(like_the_fake(texts))
+        if isinstance(self.failure, int):
+            return httpx.Response(self.failure)
+        raise self.failure("boom")
+
+
+def vec_rowids(conn: sqlite3.Connection) -> list[int]:
+    if not db.has_vec_table(conn):
+        return []
+    return sorted(int(row[0]) for row in conn.execute(f"SELECT rowid FROM {db.VEC_TABLE}"))
+
+
+class FailingEmbedder(FakeEmbedder):
+    """A query embedder whose endpoint stops answering after ``answers`` requests. For the query
+    side only, where the type does not matter: :mod:`grepogram.index` runs the remote pass for an
+    :class:`~grepogram.embed.OpenAIEmbedder` alone (:class:`DyingEndpoint`)."""
+
+    def __init__(self, answers: int = 0, error: RemoteError | None = None) -> None:
+        super().__init__()
+        self.answers = answers
+        self.error = RemoteError("api.example.com", 503) if error is None else error
+        self.requests: list[int] = []
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self._request(len(texts))
+        return super().embed(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        self._request(1)
+        return super().embed_query(text)
+
+    def _request(self, count: int) -> None:
+        self.requests.append(count)
+        if len(self.requests) > self.answers:
+            raise self.error
+
+
+class RefusingReranker(FakeReranker):
+    """A remote reranker whose endpoint refuses every request."""
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        raise RemoteError("rerank.example.com", 500)
 
 
 def make_user(

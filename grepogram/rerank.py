@@ -13,16 +13,25 @@ network for the first download, a broken cache — becomes :class:`ModelUnavaila
 skip the rerank step with a warning instead of crashing; nothing here touches torch at import
 time.
 
+:class:`HttpReranker` asks a ``/rerank`` endpoint instead: a Cohere-style one (Cohere, Jina,
+Infinity) or TEI's own, and :class:`JevReranker` asks TypeSafe's Jev decision model one yes/no
+relevance question per text; both only once :mod:`grepogram.remote` says it is confirmed.
+
 :class:`FakeReranker` is what ``GREPOGRAM_FAKE_MODELS=1`` selects for tests and CI: the share
 of the query's stems found in each text, through the same lexicon as :class:`FakeEmbedder`, so
 the fake stack agrees with itself about ``ВНЖ`` and ``residence permit``.
 """
 
+import json
 import logging
+import math
 import threading
+import time
 from collections.abc import Mapping
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
+from grepogram import remote
 from grepogram.embed import (
     AUTO_DEVICE,
     DEFAULT_MAX_SEQ_LENGTH,
@@ -34,10 +43,34 @@ from grepogram.embed import (
 )
 from grepogram.models import Config
 
+if TYPE_CHECKING:
+    import httpx
+
 log = logging.getLogger(__name__)
 
 FAKE_NAME = "fake"
 BATCH_SIZE = 32
+TEI_BATCH = 32
+"""Most texts in one TEI request, its default ``--max-client-batch-size``."""
+
+JEV_HOSTS: Mapping[str, Literal["typesafe", "cloudflare"]] = {
+    "api.typesafe.ai": "typesafe",
+    "api.us.typesafe.ai": "typesafe",
+    "api.cloudflare.com": "cloudflare",
+}
+"""The request style of a Jev endpoint, by its host."""
+JEV_WINDOW_TOKENS = 32_000
+"""The context of one call. Workers AI states 32k; TypeSafe allows 32k for the state with one
+question and 64k with all of them, so the whole call is kept under the smaller figure."""
+JEV_MARGIN_TOKENS = 2_000
+"""Left free for what the estimate misses: JSON syntax, escapes, the model's own framing."""
+JEV_CHARS_PER_TOKEN = 1.5
+"""Characters counted as one token. Deliberately low: Russian costs more tokens per character than
+English, and Jev's tokenizer is not published."""
+_JEV_QUESTION = (
+    "Is the passage at `passages.{key}` relevant to `query`, meaning it contains information "
+    "that answers, supports or contradicts it?"
+)
 
 
 @runtime_checkable
@@ -143,13 +176,184 @@ class BgeReranker:
         return scores
 
 
+type HttpFlavor = Literal["cohere", "tei"]
+
+
+class HttpReranker:
+    """A remote ``/rerank`` endpoint, Cohere-style or TEI's.
+
+    Raises :class:`ModelUnavailable` for an endpoint that is not confirmed as configured now or
+    an API key variable that is not set; :meth:`score` raises
+    :class:`~grepogram.remote.RemoteError`. A Cohere-style endpoint gets one request. TEI caps the
+    texts of a request, so it gets one per :data:`TEI_BATCH`: its cross-encoder scores each pair
+    on its own, so the scores of different requests share one scale. All of them together get the
+    time of one query-time budget, since a search is waiting.
+    """
+
+    def __init__(
+        self, cfg: Config, flavor: HttpFlavor, transport: "httpx.BaseTransport | None" = None
+    ) -> None:
+        models = cfg.models
+        self._client = remote.open_client(cfg, "rerank", self, transport)
+        self.name = models.rerank
+        self._flavor: HttpFlavor = flavor
+        self._limit = remote.text_limit(models.max_seq_length)
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        if not texts:
+            return []
+        texts = [text[: self._limit] for text in texts]
+        if self._flavor == "cohere":
+            payload = {
+                "model": self.name,
+                "query": query,
+                "documents": texts,
+                "top_n": len(texts),
+            }
+            answer = remote.post_json(self._client, "rerank", payload, budget=remote.QUERY_BUDGET)
+            results = answer.get("results") if isinstance(answer, dict) else None
+            return self._scores(results, "relevance_score", len(texts))
+        deadline = time.monotonic() + remote.QUERY_BUDGET.seconds
+        scores: list[float] = []
+        for start in range(0, len(texts), TEI_BATCH):
+            chunk = texts[start : start + TEI_BATCH]
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise remote.RemoteTimeout(
+                    self._client.base_url.host, reason="no time left in the query budget"
+                )
+            answer = remote.post_json(
+                self._client,
+                "rerank",
+                {"query": query, "texts": chunk, "raw_scores": False, "truncate": True},
+                budget=remote.RequestBudget(tries=remote.QUERY_BUDGET.tries, seconds=left),
+            )
+            scores += self._scores(answer, "score", len(chunk))
+        return scores
+
+    def _scores(self, results: object, field: str, count: int) -> list[float]:
+        """The scores of ``results`` in the order of the texts, by their ``index``."""
+        scores: list[float] = []
+        for item in remote.by_index(self._client, results, count, "score"):
+            value: Any = item.get(field)
+            try:
+                score = float(value) if type(value) in (int, float) else math.nan
+            except OverflowError:
+                score = math.inf
+            if not math.isfinite(score):
+                raise remote.malformed(self._client, "a score is missing or not a finite number")
+            scores.append(score)
+        return scores
+
+
+class JevReranker:
+    """TypeSafe's Jev decision model, through TypeSafe's API or Cloudflare Workers AI.
+
+    ``models.rerank_endpoint`` is the full URL the call is posted to, and its host picks the
+    request style (:data:`JEV_HOSTS`). One :meth:`score` is one call with one ``noul`` (yes/no)
+    question per text, and a text's score is the probability of yes. It is never split: scores of
+    separate calls do not share a scale. The query and the texts go into ``state`` as data, the
+    questions only point at them, and the texts share the characters that keep the call inside the
+    context window (:func:`fit_to_budget`).
+
+    Raises :class:`ModelUnavailable` for an endpoint that is not confirmed as configured now, whose
+    host is not one of :data:`JEV_HOSTS`, or whose API key variable is not set; :meth:`score`
+    raises :class:`~grepogram.remote.RemoteError`.
+    """
+
+    def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
+        models = cfg.models
+        self._client = remote.open_client(cfg, "rerank", self, transport)
+        style = JEV_HOSTS.get(urlsplit(models.rerank_endpoint).hostname or "")
+        if style is None:
+            raise ModelUnavailable(
+                'the "jev" reranker takes a models.rerank_endpoint on one of these hosts: '
+                + ", ".join(JEV_HOSTS)
+            )
+        self.name = models.rerank
+        self._style = style
+        self._limit = remote.text_limit(models.max_seq_length)
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        if not texts:
+            return []
+        texts = [text[: self._limit] for text in texts]
+        keys = [f"p{index}" for index in range(len(texts))]
+        questions = {
+            key: {"type": "noul", "instructions": _JEV_QUESTION.format(key=key)} for key in keys
+        }
+        passages = dict(zip(keys, self._fit(query, texts, questions), strict=True))
+        inputs = {"state": {"query": query, "passages": passages}, "questions": questions}
+        payload = (
+            {"model": self.name, "input": inputs}
+            if self._style == "cloudflare"
+            else {"model": self.name, **inputs}
+        )
+        answer = remote.post_json(self._client, "", payload, budget=remote.QUERY_BUDGET)
+        answers = self._answers(answer)
+        if answers.keys() != questions.keys():
+            raise remote.malformed(
+                self._client, f"the answers do not match the {len(keys)} questions"
+            )
+        return [self._probability(answers[key]) for key in keys]
+
+    def _fit(self, query: str, texts: list[str], questions: object) -> list[str]:
+        """``texts`` cut to the characters the window leaves beside the query and the questions."""
+        fixed = len(query) + len(json.dumps(questions))
+        room = int((JEV_WINDOW_TOKENS - JEV_MARGIN_TOKENS) * JEV_CHARS_PER_TOKEN) - fixed
+        if room < len(texts):
+            raise remote.RemoteError(
+                self._client.base_url.host,
+                reason=f"the query and {len(texts)} questions leave no room for the texts",
+            )
+        return fit_to_budget(texts, room)
+
+    def _answers(self, answer: object) -> dict[str, object]:
+        """The ``answers`` object, bare or inside Cloudflare's ``result`` envelope."""
+        if self._style == "cloudflare" and isinstance(answer, dict) and "answers" not in answer:
+            answer = answer.get("result") if answer.get("success") is not False else None
+        answers = answer.get("answers") if isinstance(answer, dict) else None
+        if not isinstance(answers, dict):
+            raise remote.malformed(self._client, "the answer holds no answers")
+        return answers
+
+    def _probability(self, answer: object) -> float:
+        value = answer.get("noul") if isinstance(answer, dict) else None
+        # NaN fails the range check too
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
+            raise remote.malformed(self._client, "a probability is missing or not between 0 and 1")
+        return float(value)
+
+
+def fit_to_budget(texts: list[str], budget: int) -> list[str]:
+    """``texts`` cut to ``budget`` characters in all, the longest first and none dropped.
+
+    Every text longer than one shared cap is cut to it, and the cap is the largest that fits: a
+    short text stays whole and leaves its share to the long ones. ``budget`` must be at least one
+    character per text.
+    """
+    left = budget
+    for position, length in enumerate(sorted(map(len, texts))):
+        cap = left // (len(texts) - position)
+        if length > cap:
+            return [text[:cap] for text in texts]
+        left -= length
+    return texts
+
+
 def load_reranker(cfg: Config) -> Reranker:
     """The configured reranker, or the fake when ``GREPOGRAM_FAKE_MODELS`` is set.
 
-    Raises :class:`ModelUnavailable` when the real model cannot be imported or loaded.
+    ``models.rerank_provider`` picks the local model or the remote endpoint. Raises
+    :class:`ModelUnavailable` when the model cannot be imported, loaded or used as configured.
     """
     if fake_models_enabled():
         return FakeReranker()
+    provider = cfg.models.rerank_provider
+    if provider == "cohere" or provider == "tei":
+        return HttpReranker(cfg, provider)
+    if provider == "jev":
+        return JevReranker(cfg)
     return BgeReranker(cfg.models.rerank, cfg.models.device, cfg.models.max_seq_length)
 
 

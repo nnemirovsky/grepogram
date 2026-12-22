@@ -1,7 +1,7 @@
 [project]
 name = "grepogram"
 dynamic = ["version"]
-description = "Local hybrid search over opt-in Telegram chats, served to agents over MCP and the CLI"
+description = "Hybrid search over a local index of opt-in Telegram chats, served to agents over MCP and the CLI"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,6 +24,7 @@ dependencies = [
     "snowballstemmer",
     "typer",
     "tomli-w",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -31,6 +32,10 @@ dense = ["sentence-transformers", "torch"]
 # Text out of media. pypdf and python-docx are pure Python and run everywhere; Vision is macOS
 # only, so OCR is simply absent elsewhere and its media is marked unsupported rather than failing.
 media = ["pypdf", "python-docx", "pyobjc-framework-Vision; sys_platform == 'darwin'"]
+
+# ONNX Runtime on the CPU for a local query embedder (`[models] local_backend = "onnx"`), run
+# without sentence-transformers or torch; `onnx` is what quantizing a model needs.
+onnx = ["onnxruntime", "onnx", "transformers"]
 
 [project.scripts]
 grepogram = "grepogram.cli:app"
@@ -75,6 +80,11 @@ module = [
     "pypdf.*",
     "docx",
     "docx.*",
+    "huggingface_hub",
+    "onnxruntime",
+    "onnxruntime.*",
+    "transformers",
+    "transformers.*",
     "Vision",
     "Quartz",
 ]

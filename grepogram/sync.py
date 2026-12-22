@@ -58,7 +58,7 @@ from typing import Any, Literal
 from telethon import errors, helpers, utils
 from telethon.tl import functions, types
 
-from grepogram import db, dialogs, index, leads, tg, units
+from grepogram import db, dialogs, index, leads, remote, tg, units
 from grepogram.accounts import (
     UNAVAILABLE_ERRORS,
     AccountStopped,
@@ -75,7 +75,7 @@ from grepogram.accounts import (
 )
 from grepogram.config import ConfigError
 from grepogram.dialogs import entity_username
-from grepogram.embed import Embedder
+from grepogram.embed import Embedder, OpenAIEmbedder
 from grepogram.models import (
     DEFAULT_ACCOUNT,
     AccountRow,
@@ -93,6 +93,7 @@ from grepogram.models import (
     chat_scope,
 )
 from grepogram.paths import FileLock, Paths
+from grepogram.remote import RemoteError
 from grepogram.sources import (
     IMPORT_PREFIX,
     Resolution,
@@ -1885,9 +1886,10 @@ async def sync_all(
     ``search.auto_sync_budget_s``.
 
     With an ``embedder`` the run ends by embedding the dirty units under the same budget and
-    lock (:func:`~grepogram.index.embed_dirty_units`); units the budget leaves unembedded and a
-    changed embedding model become ``warnings`` — the messages are synced either way. The
-    re-cut and the embedding run once per run, after every account's queue is done.
+    lock (:func:`~grepogram.index.embed_dirty_units`); units the budget leaves unembedded, a
+    failing remote embedder and a changed embedding model become ``warnings`` — the messages are
+    synced either way. The re-cut and the embedding run once per run, after every account's
+    queue is done.
     """
     with SyncLock(paths):
         current = cfg if isinstance(cfg, Config) else cfg()
@@ -1921,10 +1923,28 @@ async def _embed_after_sync(
         log.warning("dense index not updated: %s", exc)
         warnings.append(f"dense index not updated: {exc}")
         return dataclasses.replace(report, warnings=warnings)
-    pending = db.count_dirty_units(conn)
-    if pending:
+    except RemoteError as exc:
+        pending = db.count_dirty_units(conn)
+        log.warning("embedding stopped with %d units pending: %s", pending, exc)
         warnings.append(
-            f"{pending} units are not embedded yet (sync budget expired); "
+            f"embedding stopped: {remote.explain(exc)}; {pending} units are not embedded yet, "
+            "run `grepogram embed` or sync again"
+        )
+        return dataclasses.replace(report, warnings=warnings)
+    pending = db.count_dirty_units(conn)
+    failed = (
+        len(db.failed_unit_ids(conn, embedder.failure_key))
+        if isinstance(embedder, OpenAIEmbedder)
+        else 0
+    )
+    if failed:
+        warnings.append(
+            f"{failed} units are not embedded: the embedding endpoint failed on their text and "
+            f"they are set aside; {index.SET_ASIDE_HINT}"
+        )
+    if pending > failed:
+        warnings.append(
+            f"{pending - failed} units are not embedded yet (sync budget expired); "
             "run `grepogram embed` or sync again"
         )
     log.info("sync: embedded %d units, %d pending", embedded, pending)

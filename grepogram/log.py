@@ -14,7 +14,14 @@ from grepogram.paths import Paths
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 MAX_BYTES = 5 * 1024 * 1024
 BACKUP_COUNT = 3
-NOISY_LOGGERS = ("telethon", "httpx", "httpcore", "sentence_transformers", "urllib3")
+NOISY_LOGGERS = {
+    "telethon": logging.INFO,
+    "httpx": logging.WARNING,
+    "httpcore": logging.INFO,
+    "sentence_transformers": logging.INFO,
+    "urllib3": logging.INFO,
+}
+"""The lowest level each of these may log at; httpx logs every request URL at INFO."""
 
 _installed: list[logging.Handler] = []
 _previous_level: int | None = None
@@ -44,8 +51,8 @@ def setup_logging(paths: Paths, level: int | str = logging.INFO, stderr: bool = 
         handler.setFormatter(formatter)
         root.addHandler(handler)
         _installed.append(handler)
-    for name in NOISY_LOGGERS:
-        logging.getLogger(name).setLevel(max(resolved, logging.INFO))
+    for name, floor in NOISY_LOGGERS.items():
+        logging.getLogger(name).setLevel(max(resolved, floor))
 
 
 def shutdown_logging() -> None:

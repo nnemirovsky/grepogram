@@ -1,12 +1,12 @@
 """Command-line interface: ``grepogram <command>``.
 
 Commands print plain text to stdout and diagnostics to stderr; logging goes to stderr and the log
-file. ``config``, ``sources``, ``accounts`` and ``research`` are sub-apps; ``search --json``
-prints the :class:`~grepogram.models.SearchResult` and nothing else on stdout. ``search`` fuses
-lexical and dense retrieval by default (``--mode``) and reranks unless ``--no-rerank``; when the
-dense index or a model is unavailable it falls back to lexical and prints a warning on stderr.
-``sync`` embeds new units when the embedding model loads and only warns when it does not;
-``embed`` insists on the model.
+file. ``config``, ``sources``, ``accounts``, ``models`` and ``research`` are sub-apps;
+``search --json`` prints the :class:`~grepogram.models.SearchResult` and nothing else on stdout.
+``search`` fuses lexical and dense retrieval by default (``--mode``) and reranks unless
+``--no-rerank``; when the dense index or a model is unavailable it falls back to lexical and prints
+a warning on stderr. ``sync`` embeds new units when the embedding model loads and only warns when
+it does not; ``embed`` insists on the model.
 
 Every command that talks to Telegram does it as an account: ``auth``, ``dialogs``, ``sources
 add``, ``leave`` and ``research start`` take ``--account`` (``default`` when omitted, the account
@@ -21,7 +21,10 @@ command that confirms it, changes nothing and exits with :data:`CONFIRM_EXIT`; t
 with ``--confirm <token>`` then acts, and a token whose summary no longer matches is refused with
 a fresh one. The token is not proof of a human: for an agent, the human gate is the agent's own
 permission prompt (Claude Code "ask" rules on these commands), and the token only makes sure what
-is confirmed is exactly what was shown. There is no bare ``--yes``. A research grant records how it
+is confirmed is exactly what was shown. There is no bare ``--yes``. ``models remote``, which lets
+message text, queries or photos be sent to a remote model, confirms the same way and records a
+fingerprint of what was shown in the config (:func:`grepogram.remote.fingerprint`); ``models local``
+drops it and ``models status`` reads it. A research grant records how it
 was confirmed (``cli`` for the typed code, ``confirm`` for the token).
 ``research`` drives :mod:`grepogram.research` over ``research.db`` and refuses every command while
 ``[research] enabled`` is false. Its ``--json`` readers print the documents the MCP research tools
@@ -46,11 +49,13 @@ import logging
 import secrets
 import shlex
 import sqlite3
+import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, NoReturn, TextIO
+from urllib.parse import urlsplit
 
 import typer
 from telethon import TelegramClient, functions, types, utils
@@ -66,6 +71,7 @@ from grepogram import (
     filters,
     index,
     media,
+    remote,
     research,
     research_db,
     search,
@@ -100,6 +106,7 @@ from grepogram.models import (
     SyncReport,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteError, RemoteKind, RemoteQuotaError
 from grepogram.search import UnknownMessage
 
 HELP = "Local hybrid search over opt-in Telegram chats, exposed to Claude Code through MCP."
@@ -120,6 +127,11 @@ research_app = typer.Typer(
 )
 app.add_typer(accounts_app, name="accounts")
 app.add_typer(research_app, name="research")
+models_app = typer.Typer(
+    help="Show the models and confirm (or withdraw) sending data to remote ones.",
+    no_args_is_help=True,
+)
+app.add_typer(models_app, name="models")
 
 TERMINAL = "/dev/tty"
 """Where :func:`_terminal` asks a confirmation: the controlling terminal, never stdin, so
@@ -136,9 +148,10 @@ AccountOption = Annotated[str | None, typer.Option("--account", "-a", help=_ACCO
 
 CONFIRM_EXIT = 3
 """The exit code of a command that needs a confirmation and did nothing: ``research approve``,
-``accounts rm`` and ``leave`` run without ``--confirm`` and without a terminal to ask on (or with
-``--json``), or with a ``--confirm`` token that does not match the summary as it is now. Its
-output is the summary, the token that confirms exactly it and the command that does."""
+``accounts rm``, ``leave`` and ``models remote`` run without ``--confirm`` and without a
+terminal to ask on (or with ``--json``), or with a ``--confirm`` token that does not match the
+summary as it is now. Its output is the summary, the token that confirms exactly it and the
+command that does."""
 
 _CONFIRM_HELP = (
     "Confirm without a terminal: the token the same command printed with the summary when run "
@@ -469,9 +482,10 @@ async def _connected(accounts: tg.Accounts) -> AsyncIterator[dict[str, TelegramC
 
 
 def _optional_embedder(cfg: Config) -> Embedder | None:
-    """The configured embedder, or ``None`` with a warning when the model cannot load."""
+    """The embedder for what a sync or an import adds, or ``None`` with a warning when the
+    model cannot load."""
     try:
-        return embed.load_embedder(cfg)
+        return embed.load_sync_embedder(cfg)
     except ModelUnavailable as exc:
         typer.echo(f"warning: dense index not updated: {exc}", err=True)
         return None
@@ -773,7 +787,9 @@ def import_cmd(
         ),
     ] = None,
 ) -> None:
-    """Index a Telegram Desktop export of a chat this account can no longer open (offline).
+    """Index a Telegram Desktop export of a chat this account can no longer open (asks Telegram
+    nothing; what it adds is embedded as a sync's is, so a confirmed remote embedder that embeds
+    what a sync adds is sent it).
 
     Export the chat from Telegram Desktop as JSON (Settings → Advanced → Export Telegram data,
     machine-readable format), then point this at the directory it wrote. The messages are stored,
@@ -853,16 +869,20 @@ def _retitled(
 def _embed_imported(conn: sqlite3.Connection, embedder: Embedder | None) -> int | None:
     """Embed the units the import just cut; ``None`` when no model was there to do it.
 
-    The import is offline and the messages are searchable lexically the moment they are indexed,
-    so a missing model is a warning and never a failure — `grepogram embed` finishes the job.
+    The messages are searchable lexically the moment they are indexed,
+    so a missing model or a failing endpoint is a warning and never a failure — `grepogram embed`
+    finishes the job.
     """
     if embedder is None:
         return None
     try:
-        index.ensure_embedding_space(conn, embedder)
-        return index.embed_dirty_units(conn, embedder)
+        # a budget with no limit: units a remote endpoint already failed on wait for `embed`
+        return index.embed_dirty_units(conn, embedder, budget=sync.SyncBudget())
     except index.EmbeddingSpaceMismatch as exc:
         typer.echo(f"warning: dense index not updated: {exc}", err=True)
+        return None
+    except RemoteError as exc:
+        typer.echo(f"warning: embedding stopped: {remote.explain(exc)}", err=True)
         return None
 
 
@@ -906,7 +926,8 @@ def embed_cmd(
         ),
     ] = False,
 ) -> None:
-    """Embed the units the dense index does not hold yet (offline; needs the embedding model)."""
+    """Embed the units the dense index does not hold yet, with the local model or the remote one
+    you confirmed (which is then sent their text)."""
     paths, cfg, conn = _load()
     try:
         try:
@@ -915,17 +936,81 @@ def embed_cmd(
             fail(f"cannot load the embedding model: {exc}")
         try:
             with sync.SyncLock(paths):
-                index.ensure_embedding_space(conn, embedder, reembed=reembed)
-                count = index.embed_dirty_units(conn, embedder)
+                pending: int | None = None
+                patiently = _QuotaWaits(conn)
+                try:
+                    if reembed:
+                        index.ensure_embedding_space(
+                            conn,
+                            embedder,
+                            reembed=True,
+                            send=index.waiting(embedder.embed, patiently),
+                        )
+                    pending = db.count_dirty_units(conn)
+                    index.embed_dirty_units(conn, embedder, wait=patiently)
+                except RemoteError as exc:
+                    _fail_embedding(conn, exc, pending)
+                remaining = db.count_dirty_units(conn)
         except (sync.SyncInProgress, index.EmbeddingSpaceMismatch) as exc:
             fail(str(exc))
     finally:
         conn.close()
     space = f"({embedder.name}, {embedder.dim}-d)"
+    count = pending - remaining
+    if remaining:
+        fail(
+            f"embedded {count} units, {remaining} remain: the endpoint works but failed on "
+            "their text, so they are set aside",
+            hint=index.SET_ASIDE_HINT,
+        )
     if count:
         typer.echo(f"embedded {count} units {space}")
     else:
         typer.echo(f"dense index is up to date {space}")
+
+
+QUOTA_WAIT_MAX_S = 90.0
+"""The longest ``Retry-After`` `grepogram embed` waits out: a per-minute limit."""
+QUOTA_WAIT_TOTAL_S = 900.0
+"""How long `grepogram embed` waits for rate limits with nothing done in between before it gives
+up."""
+
+
+class _QuotaWaits:
+    """Waits out per-minute rate limits for `grepogram embed`, the request then sent again:
+    nobody is waiting on a search. The total is counted anew once a unit was embedded or given
+    up on."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.left = QUOTA_WAIT_TOTAL_S
+        self.seen: tuple[int, int] | None = None
+
+    def __call__(self, exc: RemoteQuotaError) -> bool:
+        seen = db.embed_progress(self.conn)
+        if self.seen is not None and seen != self.seen:
+            self.left = QUOTA_WAIT_TOTAL_S
+        self.seen = seen
+        asked = exc.retry_after
+        if asked is None or asked > QUOTA_WAIT_MAX_S or asked > self.left:
+            return False
+        wait = max(asked, 1.0)
+        typer.echo(f"rate limited by {exc.host}; waiting {wait:.0f} s", err=True)
+        time.sleep(wait)
+        self.left -= wait
+        return True
+
+
+def _fail_embedding(conn: sqlite3.Connection, exc: RemoteError, pending: int | None) -> NoReturn:
+    """Exit for an embedding pass a remote embedder ended; ``pending`` is what waited when it
+    started, ``None`` when the failure came first and nothing was changed."""
+    if pending is None:
+        fail(f"nothing was changed, the stored vectors are kept: {exc}", hint=exc.hint)
+    remaining = db.count_dirty_units(conn)
+    fail(
+        f"embedded {pending - remaining} units, {remaining} remain: {exc}",
+        hint=f"{exc.hint}; `grepogram embed` carries on from here",
+    )
 
 
 @app.command("search")
@@ -987,7 +1072,8 @@ def search_cmd(
         bool, typer.Option("--json", help="Print the result as JSON and nothing else.")
     ] = False,
 ) -> None:
-    """Search the indexed chats (offline); every hit carries a link that opens the message and
+    """Search the indexed chats without asking Telegram; a confirmed remote model is sent the
+    query (a reranker the text it ranks too). Every hit carries a link that opens the message and
     names the accounts that reach its chat."""
     _, cfg, conn = _load()
     try:
@@ -1702,6 +1788,339 @@ def _ids(values: Iterable[int]) -> str:
     return ", ".join(str(value) for value in values) or "-"
 
 
+MODELS_REMOTE_SCOPE = "models remote"
+"""What :func:`grepogram.consent.token` names a ``models remote`` token by."""
+MODEL_KINDS: tuple[RemoteKind, ...] = ("embed", "rerank", "ocr")
+_PROVIDER_KEYS: Mapping[RemoteKind, str] = {
+    "embed": "[models] embed_provider",
+    "rerank": "[models] rerank_provider",
+    "ocr": "[media] ocr_provider",
+}
+_OCR_PARKED_NOTE = (
+    "photos already parked as unsupported are read only after `grepogram extract --retry-failed`"
+)
+
+EmbedKindOption = Annotated[bool, typer.Option("--embed", help="The embedding model.")]
+RerankKindOption = Annotated[bool, typer.Option("--rerank", help="The reranking model.")]
+OcrKindOption = Annotated[bool, typer.Option("--ocr", help="The reading of text off photos.")]
+
+
+def _named_kinds(embed: bool, rerank: bool, ocr: bool) -> list[RemoteKind]:
+    return [kind for kind, named in zip(MODEL_KINDS, (embed, rerank, ocr), strict=True) if named]
+
+
+def _kinds_to_confirm(cfg: Config, named: Sequence[RemoteKind]) -> list[RemoteKind]:
+    """The kinds ``models remote`` asks about: the named ones, which must all be remote, else
+    every remote one still waiting for a confirmation."""
+    for kind in named:
+        if remote.settings(cfg, kind).provider == "local":
+            fail(
+                f'the {kind} model runs locally ({_PROVIDER_KEYS[kind]} = "local"), '
+                "so there is nothing to confirm"
+            )
+    if named:
+        return list(named)
+    waiting = [
+        kind
+        for kind in MODEL_KINDS
+        if remote.settings(cfg, kind).provider != "local" and not remote.confirmed(cfg, kind)
+    ]
+    if not waiting:
+        fail(
+            "nothing to confirm: no remote model is waiting for a confirmation",
+            hint="`grepogram models status` shows each model and its provider",
+        )
+    return waiting
+
+
+_UNIT_PARTS = (
+    "each with its date and time and its sender's name (or Telegram id), the names of attached "
+    "files and any text read out of photos, PDFs and DOCX files"
+)
+"""What :func:`grepogram.units.render_line` puts around a message's text."""
+
+
+def _embed_sends(cfg: Config) -> list[str]:
+    """What a confirmed remote embedder is sent."""
+    withheld = remote.withheld_from(cfg, "embed")
+    when = (
+        "on `grepogram embed`, which sends whatever has no vector yet; what a sync or an import "
+        "adds, in a research run too, is embedded on this machine and not sent then"
+        if "sync" in withheld
+        else "after each sync, including the one the MCP server runs before a search when the "
+        "index is stale, after an import, in a research run and on `grepogram embed`"
+    )
+    sends = [
+        "the text of every indexed message, private chats and other people's messages "
+        f"included, {_UNIT_PARTS} ({when})"
+    ]
+    if "queries" not in withheld:
+        sends.append(
+            "every search query; a search may also send a few stored messages, to check the "
+            "endpoint against the stored vectors"
+        )
+    return sends
+
+
+def _sent_to(cfg: Config, kind: RemoteKind) -> list[str]:
+    if kind == "embed":
+        return _embed_sends(cfg)
+    if kind == "rerank":
+        return [
+            "every search query, in every search mode, unless that search turns reranking off",
+            "the text of the messages each search ranks, which can be any indexed message, "
+            f"private chats and other people's messages included, {_UNIT_PARTS}",
+        ]
+    return [
+        "the image of each photo `grepogram extract` reads, in any indexed chat, private chats "
+        "and other people's photos included"
+    ]
+
+
+def _withheld(cfg: Config, kind: RemoteKind) -> list[str]:
+    """What a ``kind`` model is not sent, where a reader could take silence for more."""
+    if "queries" not in remote.withheld_from(cfg, kind):
+        return []
+    return [
+        "search queries: they are embedded on this machine. This is about the embedder only: a "
+        "remote reranker, once confirmed, is sent every search query"
+    ]
+
+
+def _shown(value: str) -> str:
+    """``value`` as a summary shows it: a control character in a config value must not be able
+    to redraw or hide a line of what is being confirmed."""
+    return value if value.isprintable() else repr(value)
+
+
+def _remote_summary(cfg: Config, kinds: Sequence[RemoteKind]) -> str:
+    """What confirming ``kinds`` allows, as the token binds it: nothing a sync changes."""
+    lines = ["confirming lets grepogram send data to remote models:"]
+    for kind in kinds:
+        current = remote.settings(cfg, kind)
+        lines += [
+            f"  {kind}:",
+            f"    provider: {current.provider}",
+            f"    endpoint: {_shown(current.endpoint)}",
+            f"    model: {_shown(current.model)}",
+            "    sends:",
+            *(f"      - {sent}" for sent in _sent_to(cfg, kind)),
+        ]
+        withheld = _withheld(cfg, kind)
+        if withheld:
+            lines += ["    does not send:", *(f"      - {kept}" for kept in withheld)]
+    lines += [
+        "chats that a research run adds are indexed like any other, so theirs are sent too",
+        "PRIVACY.md lists exactly what each model receives",
+    ]
+    return "\n".join(lines)
+
+
+def _remote_notes(conn: sqlite3.Connection, cfg: Config, kinds: Sequence[RemoteKind]) -> list[str]:
+    """What is shown with the summary but is no part of the token."""
+    notes: list[str] = []
+    if "embed" in kinds:
+        units, characters = db.unit_totals(conn)
+        notes.append(
+            f"the index holds {units} units, {characters} characters now; a full re-embed sends "
+            f"each of them, cut to {remote.text_limit(cfg.models.max_seq_length)} characters"
+        )
+        reranker = remote.settings(cfg, "rerank")
+        if reranker.provider != "local" and "rerank" not in kinds:
+            state = "confirmed" if remote.confirmed(cfg, "rerank") else "not confirmed yet"
+            host = _shown(urlsplit(reranker.endpoint).hostname or reranker.endpoint)
+            notes.append(
+                f"the reranker at {host} is remote and {state}: once confirmed it is sent every "
+                "search query and the text it ranks"
+            )
+    if "ocr" in kinds:
+        notes.append(_OCR_PARKED_NOTE)
+    return notes
+
+
+def _with_consent(cfg: Config, kind: RemoteKind, value: str) -> Config:
+    if kind == "embed":
+        return dataclasses.replace(cfg, models=dataclasses.replace(cfg.models, embed_consent=value))
+    if kind == "rerank":
+        return dataclasses.replace(
+            cfg, models=dataclasses.replace(cfg.models, rerank_consent=value)
+        )
+    return dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr_consent=value))
+
+
+@models_app.command("status")
+def models_status(as_json: JsonOption = False) -> None:
+    """Show each model's provider, endpoint and model, whether a remote one is confirmed, and
+    who embeds search queries and what a sync adds.
+
+    A local model has no endpoint to show: the one a config may still hold is neither used nor
+    checked, so it is not printed.
+    """
+    cfg = _load_config(Paths.from_env())
+    document: dict[str, dict[str, object]] = {}
+    for kind in MODEL_KINDS:
+        current = remote.settings(cfg, kind)
+        local = current.provider == "local"
+        document[kind] = {
+            "provider": current.provider,
+            "endpoint": None if local else current.endpoint,
+            "model": None if local and kind == "ocr" else current.model,
+            "confirmed": remote.confirmed(cfg, kind),
+        }
+    remote_embed = cfg.models.embed_provider != "local"
+    withheld = remote.withheld_from(cfg, "embed")
+    queries = remote_embed and "queries" not in withheld
+    synced = remote_embed and "sync" not in withheld
+    document["embed"]["queries_embedded_by"] = "remote" if queries else "local"
+    document["embed"]["sync_embedded_by"] = "remote" if synced else "local"
+    if as_json:
+        _echo_json(document)
+        return
+    rows = []
+    for name, entry in document.items():
+        state = "-" if entry["provider"] == "local" else "yes" if entry["confirmed"] else "no"
+        endpoint, model = entry["endpoint"], entry["model"]
+        rows.append(
+            (
+                name,
+                str(entry["provider"]),
+                "-" if endpoint is None else _shown(str(endpoint)),
+                "-" if model is None else _shown(str(model)),
+                state,
+            )
+        )
+    _print_table(("kind", "provider", "endpoint", "model", "confirmed"), rows)
+    unconfirmed = "" if document["embed"]["confirmed"] else ", not confirmed, so not at all"
+    for what, by_remote in (("search queries are", queries), ("what a sync adds is", synced)):
+        who = f"the remote endpoint{unconfirmed}" if by_remote else "this machine"
+        typer.echo(f"{what} embedded by: {who}")
+
+
+@models_app.command("remote")
+def models_remote(
+    embed_kind: EmbedKindOption = False,
+    rerank_kind: RerankKindOption = False,
+    ocr_kind: OcrKindOption = False,
+    confirm: ConfirmOption = None,
+    as_json: ConfirmJsonOption = False,
+) -> None:
+    """Confirm that data may be sent to the remote models the config names.
+
+    With no --embed, --rerank or --ocr it covers every remote model not yet confirmed. At a
+    terminal it asks there first (type back the code it shows). Without one, or with --json, it
+    prints what would be sent where and a confirmation token, changes nothing and exits 3; the
+    same command with --confirm TOKEN confirms while that summary still holds. The confirmation
+    is bound to the provider, the endpoint URL and the model, and for the embedder to whether it
+    gets search queries and each sync's messages: change one of the first three, or let it get
+    more, and the model stays off until it is confirmed again.
+    """
+    named = _named_kinds(embed_kind, rerank_kind, ocr_kind)
+    paths, cfg, conn = _load()
+    try:
+        kinds = _kinds_to_confirm(cfg, named)
+        notes = _remote_notes(conn, cfg, kinds)
+    finally:
+        conn.close()
+    summary = _remote_summary(cfg, kinds)
+
+    def ask_by_token(
+        summary: str, kinds: Sequence[RemoteKind], error: str | None = None
+    ) -> NoReturn:
+        token = consent.token(MODELS_REMOTE_SCOPE, kinds, summary)
+        flags = [f"--{kind}" for kind in kinds]
+        command = " ".join(["grepogram", "models", "remote", *flags, "--confirm", token])
+        _needs_confirmation(summary, token, command, as_json=as_json, error=error, notes=notes)
+
+    if confirm is None:
+        if as_json:
+            ask_by_token(summary, kinds)
+        try:
+            with _terminal("grepogram models remote") as tty:
+                typer.echo(summary)
+                for note in notes:
+                    typer.echo(note)
+                confirmed = _ask(tty, "send this data to the remote models above?")
+        except NoTerminal:
+            ask_by_token(summary, kinds)
+        if not confirmed:
+            typer.echo("nothing confirmed")
+            return
+
+    def record(current: Config) -> Config:
+        # rebuilt under the config lock, so what is recorded is exactly what was confirmed
+        now = _kinds_to_confirm(current, named)
+        rebuilt = _remote_summary(current, now)
+        if confirm is not None:
+            token = consent.token(MODELS_REMOTE_SCOPE, now, rebuilt)
+            refused = consent.problem(confirm, token)
+            if refused:
+                ask_by_token(rebuilt, now, refused)
+        elif rebuilt != summary:
+            fail("the model settings changed while you were asked; nothing was changed")
+        for kind in now:
+            current = _with_consent(current, kind, remote.consent_value(current, kind))
+        return current
+
+    try:
+        config.update(paths, record)
+    except ConfigError as exc:
+        fail(str(exc), hint=exc.hint)
+    if as_json:
+        document: dict[str, object] = {"confirmed": kinds}
+        if "ocr" in kinds:
+            document["notes"] = [_OCR_PARKED_NOTE]
+        _echo_json(document)
+        return
+    typer.echo(f"confirmed: {', '.join(kinds)}")
+    if "ocr" in kinds:
+        typer.echo(_OCR_PARKED_NOTE)
+
+
+@models_app.command("local")
+def models_local(
+    embed_kind: EmbedKindOption = False,
+    rerank_kind: RerankKindOption = False,
+    ocr_kind: OcrKindOption = False,
+) -> None:
+    """Withdraw the confirmation of remote models: nothing is sent to them until confirmed again.
+
+    With no --embed, --rerank or --ocr it withdraws every confirmation. The provider settings
+    stay as they are, so a model left remote is simply off. A sync, embed or extract that is
+    already running stops before its next request.
+    """
+    kinds = _named_kinds(embed_kind, rerank_kind, ocr_kind) or list(MODEL_KINDS)
+    paths = Paths.from_env()
+    cleared: list[RemoteKind] = []
+
+    def clear(current: Config) -> Config:
+        for kind in kinds:
+            if remote.settings(current, kind).consent:
+                current = _with_consent(current, kind, "")
+                cleared.append(kind)
+        return current
+
+    try:
+        if paths.config_file.exists():
+            with config.ConfigLock(paths):
+                changed = clear(config.load(paths))
+                # a save drops the file's comments, so nothing to withdraw means nothing written
+                if cleared:
+                    config.save(changed, paths)
+    except ConfigError as exc:
+        fail(str(exc), hint=exc.hint)
+    if not cleared:
+        typer.echo("no confirmation to withdraw")
+        return
+    typer.echo(f"withdrawn: {', '.join(cleared)}")
+    cfg = _load_config(paths)
+    for kind in cleared:
+        if remote.settings(cfg, kind).provider != "local":
+            typer.echo(
+                f"{kind} stays off until `grepogram models remote --{kind}`, or set "
+                f'{_PROVIDER_KEYS[kind]} = "local"'
+            )
+
+
 @research_app.command("start")
 def research_start(
     question: Annotated[str, typer.Argument(help="What the research is about, in your words.")],
@@ -2316,7 +2735,13 @@ def _terminal(command: str) -> Iterator[TextIO]:
 
 
 def _needs_confirmation(
-    summary: str, token: str, command: str, *, as_json: bool, error: str | None = None
+    summary: str,
+    token: str,
+    command: str,
+    *,
+    as_json: bool,
+    error: str | None = None,
+    notes: Sequence[str] = (),
 ) -> NoReturn:
     """The ask step: print ``summary``, the ``token`` bound to it and the ``command`` that
     confirms through it, then exit :data:`CONFIRM_EXIT` with nothing done.
@@ -2325,16 +2750,23 @@ def _needs_confirmation(
     and token follow it. The text ends with ``command`` alone on its last line, so an agent can
     show the user the summary and then run it, behind its own permission prompt; ``--json``
     prints ``{"summary", "confirm", "command"}`` (and ``error``) instead.
+
+    ``notes`` are shown after the summary and are no part of the token, so what they count may
+    change between asking and confirming (``"notes"`` in the JSON).
     """
     if error:
         typer.echo(f"error: {error}", err=True)
     if as_json:
-        document: dict[str, str] = {"summary": summary, "confirm": token, "command": command}
+        document: dict[str, object] = {"summary": summary, "confirm": token, "command": command}
+        if notes:
+            document["notes"] = list(notes)
         if error:
             document["error"] = error
         _echo_json(document)
     else:
         typer.echo(summary)
+        for note in notes:
+            typer.echo(note)
         typer.echo("")
         typer.echo("nothing was changed: this needs the user's confirmation of exactly the above.")
         typer.echo(f"confirmation token: {token}")

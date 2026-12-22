@@ -8,6 +8,7 @@ tools. Everything is an immutable, slotted dataclass so it serialises with ``dat
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypedDict
 
@@ -80,6 +81,15 @@ ProbeResult = Literal["probed", "unavailable", "unresolvable"]
 invite, a banned account, no such username); or this account holds nothing that addresses it
 (a private chat known only by its id), so nothing was asked and nothing is guessed."""
 
+EmbedProvider = Literal["local", "openai"]
+"""Where the embedder runs: on this machine, or behind an OpenAI-compatible ``/embeddings``."""
+RerankProvider = Literal["local", "cohere", "tei", "jev"]
+"""Where the reranker runs: on this machine, or behind one of three ``/rerank``-like APIs."""
+OcrProvider = Literal["local", "azure"]
+"""Who reads text off photos: macOS Vision, or Azure AI Document Intelligence."""
+RemoteAuth = Literal["bearer", "api-key"]
+"""How a remote model is sent its key: ``Authorization: Bearer`` or an ``api-key`` header."""
+
 
 DEFAULT_ACCOUNT = "default"
 """The implicit account: always present, signed in by ``grepogram auth``, session in
@@ -100,14 +110,52 @@ class TelegramCfg:
     api_hash: str = ""
 
 
+QueryProvider = Literal["same", "local"]
+"""What embeds a search query: the bulk embedder, or the same model on this machine."""
+LocalBackend = Literal["torch", "onnx"]
+"""How the local query embedder runs: torch, or ONNX Runtime on the CPU."""
+SyncEmbedder = Literal["bulk", "query"]
+"""Which of the two embedders embeds the units a sync adds."""
+
+
 @dataclass(frozen=True, slots=True)
 class ModelsCfg:
+    """Which models embed and rerank, and where each of them runs.
+
+    ``embed`` and ``rerank`` are model ids whichever provider serves them. The ``*_endpoint``,
+    ``*_api_key_env`` (the *name* of the environment variable, never the key) and ``*_auth``
+    settings are read only when the provider is remote, and :func:`grepogram.config.from_dict`
+    checks them only then. A ``*_consent`` value is the fingerprint of what the user confirmed;
+    a remote model whose fingerprint does not match stays off.
+    """
+
     embed: str = "BAAI/bge-m3"
     rerank: str = "BAAI/bge-reranker-v2-m3"
     device: str = "auto"
     max_seq_length: int = 512
     """Token cap both models truncate at: a longer unit is embedded and reranked only up to it.
     Changing it re-embeds nothing by itself — ``grepogram embed --reembed`` does."""
+    embed_provider: EmbedProvider = "local"
+    embed_endpoint: str = ""
+    embed_api_key_env: str = ""
+    embed_auth: RemoteAuth = "bearer"
+    embed_dim: int = 0
+    """Vector width of a remote embedder, which is never asked for it; a local one knows."""
+    embed_send_dimensions: bool = False
+    embed_batch: int = 32
+    """Most texts in one request to a remote embedder; 32 is what a default TEI server takes."""
+    embed_consent: str = ""
+    rerank_provider: RerankProvider = "local"
+    rerank_endpoint: str = ""
+    rerank_api_key_env: str = ""
+    rerank_auth: RemoteAuth = "bearer"
+    rerank_consent: str = ""
+    query_provider: QueryProvider = "same"
+    local_backend: LocalBackend = "torch"
+    onnx_file: str = ""
+    """The ONNX file of the local query embedder: a file of the ``embed`` repository, or an
+    absolute path into a model directory of the user's own."""
+    sync_embedder: SyncEmbedder = "bulk"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,13 +200,18 @@ class MediaCfg:
     ``enabled`` switches the whole pass off; ``ocr`` and ``documents`` switch one kind of
     extractor off, which parks that media at ``db.MEDIA_DISABLED`` instead of re-reading it on
     every pass. ``max_download_mb`` is checked against the size Telegram reports before anything
-    is fetched, so an oversized file costs no traffic at all.
+    is fetched, so an oversized file costs no traffic at all. The ``ocr_*`` settings say where
+    photos are read, on the terms :class:`ModelsCfg` sets for its own remote models.
     """
 
     enabled: bool = True
     ocr: bool = True
     documents: bool = True
     max_download_mb: int = 20
+    ocr_provider: OcrProvider = "local"
+    ocr_endpoint: str = ""
+    ocr_api_key_env: str = ""
+    ocr_consent: str = ""
 
 
 def _limit(default: int, ceiling: int) -> Any:
@@ -302,6 +355,9 @@ class Config:
     research: ResearchCfg = field(default_factory=ResearchCfg)
     accounts: list[AccountCfg] = field(default_factory=list)
     sources: list[Source] = field(default_factory=list)
+    path: Path | None = field(default=None, compare=False)
+    """The file this was read from, ``None`` for a config built in memory. A remote model reads it
+    again before it sends anything (:func:`grepogram.remote.consent_guard`)."""
 
     def account_names(self) -> tuple[str, ...]:
         """Every account this config knows: :data:`DEFAULT_ACCOUNT` first, then ``accounts``."""

@@ -24,6 +24,11 @@ against ``[media] max_download_mb``, download into a scratch directory, extract,
 whole batch at once so a flood wait keeps what the run earned. The temp file goes in a
 ``finally``, whatever happened.
 
+Photos read remotely (``[media] ocr_provider = "azure"``) change two things. While that provider
+cannot be used and Vision cannot stand in, photos are parked as ``MEDIA_DISABLED`` with a warning,
+and a later run queues them again by itself. A failure of the endpoint stops photos for the run,
+not documents (:class:`_Photos`).
+
 A batch that read something ends by cutting the units holding those messages again
 (:func:`grepogram.units.invalidate_units_for`, once per batch) and indexing the delta. That is
 not optional bookkeeping: the ``indexed = 0`` flag ``set_media_text`` raises is cleared by the
@@ -42,7 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, get_args
 
-from grepogram import accounts, db, extract, index, sync, units
+from grepogram import accounts, db, extract, index, remote, sync, units
 from grepogram.extract import ExtractError, Extractor
 from grepogram.models import ChatRow, Config, MediaKind, MediaReport, MessageRow
 
@@ -91,6 +96,7 @@ def resolve_offline_states(
     extractors: dict[MediaKind, Extractor],
     *,
     retry_failed: bool = False,
+    held: frozenset[MediaKind] = frozenset(),
 ) -> tuple[int, int, int]:
     """Park what the stored ``media_kind`` already decides; ``(unsupported, disabled, requeued)``.
 
@@ -112,18 +118,27 @@ def resolve_offline_states(
     parked as unsupported, since installing the ``media`` extra is exactly what makes those
     readable and there is no other way back out of that state.
 
+    A ``held`` kind has no extractor only for now (:func:`_held_kinds`): it waits as
+    ``MEDIA_DISABLED`` rather than unsupported, so a later run queues it again by itself. What
+    waits this way is not counted as switched off.
+
     None of these updates touches ``indexed``: see :func:`grepogram.db.move_media_state`.
     """
     off = disabled_kinds(cfg)
-    unsupported = [kind for kind in ALL_KINDS if kind not in extractors]
-    disabled = [kind for kind in ALL_KINDS if kind in extractors and kind in off]
-    live = [kind for kind in ALL_KINDS if kind in extractors and kind not in off]
+    known = [kind for kind in ALL_KINDS if kind in extractors or kind in held]
+    unsupported = [kind for kind in ALL_KINDS if kind not in known]
+    disabled = [kind for kind in known if kind in off]
+    waiting = [kind for kind in known if kind in held and kind not in off]
+    live = [kind for kind in known if kind not in off and kind not in held]
     parked = db.move_media_state(conn, unsupported, frm=db.MEDIA_PENDING, to=db.MEDIA_UNSUPPORTED)
     switched = db.move_media_state(conn, disabled, frm=db.MEDIA_PENDING, to=db.MEDIA_DISABLED)
     requeued = db.move_media_state(conn, live, frm=db.MEDIA_DISABLED, to=db.MEDIA_PENDING)
     if retry_failed:
         requeued += db.move_media_state(conn, live, frm=db.MEDIA_FAILED, to=db.MEDIA_PENDING)
         requeued += db.move_media_state(conn, live, frm=db.MEDIA_UNSUPPORTED, to=db.MEDIA_PENDING)
+        for frm in (db.MEDIA_FAILED, db.MEDIA_UNSUPPORTED):
+            db.move_media_state(conn, waiting, frm=frm, to=db.MEDIA_DISABLED)
+    db.move_media_state(conn, waiting, frm=db.MEDIA_PENDING, to=db.MEDIA_DISABLED)
     if "document" in live:
         parked += db.park_unreadable_documents(conn, extract.DOCUMENT_SUFFIXES)
     return parked, switched, requeued
@@ -178,10 +193,13 @@ async def run(
             chats_unreachable=cut_off,
             warnings=["[media] enabled is false in the config; nothing was extracted"],
         )
-    extractors = extract.registry()
+    extractors, ocr_problem = extract.registry(cfg)
+    held = _held_kinds(cfg, extractors)
     unsupported, disabled, requeued = resolve_offline_states(
-        conn, cfg, extractors, retry_failed=retry_failed
+        conn, cfg, extractors, retry_failed=retry_failed, held=held
     )
+    warnings = _ocr_warnings(conn, cfg, ocr_problem, held)
+    remote_photos = _Photos()
     tally = dict.fromkeys(
         (db.MEDIA_EXTRACTED, db.MEDIA_FAILED, db.MEDIA_SKIPPED, db.MEDIA_UNSUPPORTED), 0
     )
@@ -202,12 +220,20 @@ async def run(
                     conn,
                     chat=chat,
                     extractors=extractors,
+                    photos=remote_photos,
                     cfg=cfg,
                     scratch=scratch,
                     budget=budget,
                     tally=tally,
                 ),
             )
+    if remote_photos.stopped is not None:
+        warnings.append(
+            "remote OCR stopped, so no more photos are read this run: "
+            f"{remote.explain(remote_photos.stopped)}; a later run reads what is left"
+        )
+    elif remote_photos.failure is not None:
+        warnings.append(f"remote OCR failed on a photo: {remote.explain(remote_photos.failure)}")
     remaining, unreachable, cut_off = _queue_left(
         conn, list(route.routes), [chat.id for chat in route.unreachable]
     )
@@ -221,8 +247,74 @@ async def run(
         remaining=remaining,
         unreachable=unreachable,
         chats_unreachable=cut_off,
-        warnings=route.warnings,
+        warnings=warnings + route.warnings,
     )
+
+
+@dataclass(slots=True)
+class _Photos:
+    """What remote OCR's failures have cost this run.
+
+    A 5xx, a timeout, a broken-off connection or an unusable answer may be about the one photo:
+    it is set aside (``suspect``) and the next
+    one tried. When that one is read, the suspect is marked failed; when it fails the same way,
+    the suspect is marked failed too and photos stop for the run, so a photo the service cannot
+    swallow never holds the queue for good. Any other failure is the endpoint's and stops photos
+    at once. Documents go on either way.
+    """
+
+    suspect: int | None = None
+    failure: remote.RemoteError | None = None
+    stopped: remote.RemoteError | None = None
+
+    def failed(self, row_id: int, exc: remote.RemoteError) -> int | None:
+        """Record one photo's failure; the row to mark failed for it, if any."""
+        self.failure = exc
+        # not remote.may_be_input: a 404, a wrong endpoint URL, would mark a photo every run
+        tied = (
+            isinstance(exc, remote.RemoteTimeout | remote.RemoteBroken | remote.RemoteMalformed)
+            or (exc.status or 0) >= 500
+        )
+        if not tied:
+            self.stopped = exc
+            return None
+        if self.suspect is None:
+            self.suspect = row_id
+            return None
+        self.stopped = exc
+        return self.read()
+
+    def read(self) -> int | None:
+        """The suspect, if there is one, now that another photo has been answered."""
+        suspect, self.suspect = self.suspect, None
+        return suspect
+
+
+def _held_kinds(cfg: Config, extractors: Mapping[MediaKind, Extractor]) -> frozenset[MediaKind]:
+    """The kinds that wait: photos, while remote OCR is not usable.
+
+    Parking them as unsupported would take ``extract --retry-failed`` to undo, for someone who
+    only has not confirmed the endpoint yet.
+    """
+    if cfg.media.ocr_provider != "local" and "photo" not in extractors:
+        return frozenset({"photo"})
+    return frozenset()
+
+
+def _ocr_warnings(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    problem: str | None,
+    held: frozenset[MediaKind],
+) -> list[str]:
+    """Why remote OCR is not reading the unread photos, when there are any to read."""
+    if not cfg.media.ocr or problem is None:
+        return []
+    photos = db.count_media(conn, "photo", (db.MEDIA_PENDING, db.MEDIA_DISABLED))
+    if not photos:
+        return []
+    instead = f"{photos} photos wait" if held else "photos are read with macOS Vision instead"
+    return [f"{problem}; {instead}"]
 
 
 def _flood_warning(seconds: int) -> str:
@@ -291,6 +383,7 @@ async def _extract_chat(
     client: Any,
     chat: ChatRow,
     extractors: dict[MediaKind, Extractor],
+    photos: _Photos,
     cfg: Config,
     scratch: Path,
     budget: sync.SyncBudget,
@@ -306,21 +399,25 @@ async def _extract_chat(
         rows = db.messages_pending_media(conn, BATCH, chat.id)
         if not rows:
             return
-        outcomes = await _extract_batch(client, chat, rows, extractors, cfg, scratch, budget)
+        outcomes = await _extract_batch(
+            conn, client, chat, rows, extractors, photos, cfg, scratch, budget
+        )
         await sync.joined_to_thread(
             functools.partial(_store, conn, stored, cfg, outcomes), budget.cancel
         )
         for outcome in outcomes:
             tally[outcome.state] += 1
-        if len(outcomes) < len(rows):
-            return  # the budget ran out inside the batch; the rest stays queued for the next run
+        if photos.stopped is not None:
+            db.move_media_state(conn, ["photo"], frm=db.MEDIA_PENDING, to=db.MEDIA_DISABLED)
 
 
 async def _extract_batch(
+    conn: sqlite3.Connection,
     client: Any,
     chat: ChatRow,
     rows: Sequence[MessageRow],
     extractors: dict[MediaKind, Extractor],
+    photos: _Photos,
     cfg: Config,
     scratch: Path,
     budget: sync.SyncBudget,
@@ -332,6 +429,9 @@ async def _extract_batch(
     back by id rather than by position, so a short or reordered reply cannot shift a row's
     outcome onto its neighbour. Telegram is asked by the chat's peer id and the rows are keyed by
     its row id, which a private chat stored under a synthetic id does not share.
+
+    A failure of the remote OCR endpoint is recorded in ``photos``; the photo that met it waits
+    as ``MEDIA_DISABLED``, which a later run queues again, and the batch goes on.
     """
     fetched = await client.get_messages(chat.peer_id, ids=[row.msg_id for row in rows])
     by_id = {int(msg.id): msg for msg in fetched or () if msg is not None}
@@ -340,9 +440,22 @@ async def _extract_batch(
     for row in rows:
         if budget.expired:
             break
-        outcomes.append(
-            await _extract_one(client, row, by_id.get(row.msg_id), extractors, cap, scratch, budget)
-        )
+        if row.media_kind == "photo" and photos.stopped is not None:
+            continue
+        msg = by_id.get(row.msg_id)
+        try:
+            outcome = await _extract_one(client, row, msg, extractors, cap, scratch, budget)
+        except remote.RemoteError as exc:
+            log.warning("remote OCR failed: %s", exc)
+            row_id = int(row.id or 0)
+            db.set_media_state(conn, [row_id], db.MEDIA_DISABLED)
+            suspect = photos.failed(row_id, exc)
+        else:
+            outcomes.append(outcome)
+            answered = row.media_kind == "photo" and outcome.state == db.MEDIA_EXTRACTED
+            suspect = photos.read() if answered else None
+        if suspect is not None:
+            outcomes.append(_Outcome(suspect, db.MEDIA_FAILED))
     return outcomes
 
 

@@ -187,11 +187,11 @@ def test_connection_usable_from_second_thread(conn: sqlite3.Connection) -> None:
 def test_fresh_migrate_creates_schema() -> None:
     connection = db.connect(":memory:")
     assert db.schema_version(connection) == 0
-    assert db.migrate(connection) == db.SCHEMA_VERSION == 9
+    assert db.migrate(connection) == db.SCHEMA_VERSION == 10
     assert TABLES <= _names(connection, "table")
     assert INDEXES <= _names(connection, "index")
-    assert db.schema_version(connection) == 9
-    assert db.get_meta(connection, "schema_version") == "9"
+    assert db.schema_version(connection) == 10
+    assert db.get_meta(connection, "schema_version") == "10"
     assert {"links_read", "lead_seq"} <= _columns(connection, "messages")
     assert db.lead_clock(connection) == 1 and len(db.index_id(connection)) == 16
     assert {"peer_id", "scope"} <= _columns(connection, "chats")
@@ -274,7 +274,9 @@ def test_fresh_migrate_adds_the_v6_columns_exactly_once() -> None:
 
 
 _V8_COLUMNS = frozenset({"fwd_peer_id", "fwd_msg_id", "fwd_date", "links_read", "lead_seq"})
-"""The columns steps 8 and 9 add to ``messages``, left out of a dump compared across them."""
+"""The columns steps 8 and 9 add to ``messages``."""
+_ADDED_COLUMNS = _V8_COLUMNS | {"embed_failed", "embed_slow"}
+"""With what step 10 adds to ``units``: left out of a dump compared across the upgrade."""
 
 
 def _identity_dump(conn: sqlite3.Connection) -> dict[str, list[tuple[object, ...]]]:
@@ -293,7 +295,9 @@ def _identity_dump(conn: sqlite3.Connection) -> dict[str, list[tuple[object, ...
         rows = conn.execute(f"SELECT * FROM {table} ORDER BY id")
         dumped[table] = [
             tuple(
-                value for key, value in zip(row.keys(), row, strict=True) if key not in _V8_COLUMNS
+                value
+                for key, value in zip(row.keys(), row, strict=True)
+                if key not in _ADDED_COLUMNS
             )
             for row in rows
         ]
@@ -347,7 +351,7 @@ def test_migrate_upgrades_a_v6_index_and_fills_chat_identity(v6_conn: sqlite3.Co
         )
     before = _identity_dump(connection)
 
-    assert db.migrate(connection) == db.SCHEMA_VERSION == 9
+    assert db.migrate(connection) == db.SCHEMA_VERSION == 10
 
     assert _identity_dump(connection) == before
     stored = {chat.id: chat for chat in db.list_chats(connection)}
@@ -411,7 +415,7 @@ def test_migrate_upgrades_a_v7_index_and_marks_where_link_capture_starts(
         )
     before = _identity_dump(connection)
 
-    assert db.migrate(connection) == db.SCHEMA_VERSION == 9
+    assert db.migrate(connection) == db.SCHEMA_VERSION == 10
 
     assert _identity_dump(connection) == before
     stored = db.get_messages(connection, -1001)
@@ -452,7 +456,7 @@ def test_step_nine_marks_read_rows_from_what_was_stored(v6_conn: sqlite3.Connect
         )
     connection.execute("INSERT INTO message_links VALUES (1, 'link', '@x')")
 
-    assert db.migrate(connection) == 9
+    assert db.migrate(connection) == 10
 
     read = dict(connection.execute("SELECT id, links_read FROM messages").fetchall())
     assert read == {1: 1, 2: 1, 3: 1, 4: 0}

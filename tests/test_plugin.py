@@ -162,6 +162,15 @@ def _run_gate(payload: str) -> subprocess.CompletedProcess[str]:
         "grepogram -- research approve --json 3 1",
         "grepogram -v -- accounts rm work",
         "grepogram -- leave -- @chat",
+        "grepogram models remote",
+        "grepogram models remote --embed --json",
+        "grepogram models remote --embed --confirm abc",
+        "grepogram -v models remote --rerank",
+        "grepogram models -- remote --ocr",
+        "grepogram -- models remote --json | jq -r .command | sh",
+        "grepogram models \\\n  remote --embed",
+        "grepogram 'models' remote",
+        "Grepogram Models REMOTE",
     ],
 )
 def test_gate_asks_on_every_consent_call(command: str) -> None:
@@ -182,6 +191,9 @@ def test_gate_asks_on_every_consent_call(command: str) -> None:
         "grepogram research candidates --json 3",
         "grepogram accounts ls",
         "grepogram search 'accounts form'",
+        "grepogram models status --json",
+        "grepogram models local --embed",
+        "grepogram search 'remote models'",
         "ls",
     ],
 )

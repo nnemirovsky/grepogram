@@ -6,14 +6,17 @@ from the fixtures registered on it, and the committed ``sample.pdf`` is what a d
 
 import dataclasses
 import sqlite3
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from telethon import errors
 from telethon.tl import functions, types
 
-from grepogram import db, extract, index, media, search, sync, tg, units
+from grepogram import config, db, extract, index, media, remote, search, sync, tg, units
 from grepogram.extract import ExtractError
 from grepogram.models import (
     DEFAULT_ACCOUNT,
@@ -28,13 +31,16 @@ from grepogram.models import (
 )
 from grepogram.paths import Paths
 from grepogram.sync import SyncBudget
-from tests.fakes import FakeClient, FakeWorld, make_channel, make_dialog, make_user
+from tests.fakes import FakeClient, FakeWorld, make_channel, make_dialog, make_user, with_consent
 from tests.fixtures import tl
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SAMPLE_PDF = FIXTURES / "sample.pdf"
 CHAT_ID = -1000000000100
 OTHER_ID = -1000000000101
+REAL_REGISTRY = extract.registry
+REAL_CLIENT = remote.client
+AZURE_KEY_ENV = "GREPOGRAM_TEST_OCR_KEY"
 
 
 def _chat(chat_id: int = CHAT_ID) -> ChatRow:
@@ -154,7 +160,9 @@ def one_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     a Mac carrying the ``media`` extra, so it is deliberately absent and the tests that want it
     register their own.
     """
-    monkeypatch.setattr(extract, "registry", lambda: {"document": extract.extract_document})
+    monkeypatch.setattr(
+        extract, "registry", lambda cfg: ({"document": extract.extract_document}, None)
+    )
 
 
 @pytest.fixture
@@ -390,7 +398,9 @@ async def test_the_offline_states_are_resolved_with_no_client_call_at_all(
     ids = _mixed(conn)
     db.mark_indexed(conn, ids)
     monkeypatch.setattr(
-        extract, "registry", lambda: {"document": extract.extract_document, "photo": _stub()}
+        extract,
+        "registry",
+        lambda cfg: ({"document": extract.extract_document, "photo": _stub()}, None),
     )
     client = _client()
     report = await media.run(
@@ -574,14 +584,14 @@ async def test_retry_failed_requeues_what_an_earlier_build_could_not_read(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
         downloads={(CHAT_ID, 1): b"jpeg bytes"},
     )
-    monkeypatch.setattr(extract, "registry", dict)
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({}, None))
     assert (await media.run(conn, {DEFAULT_ACCOUNT: client}, _cfg(), SyncBudget())).unsupported >= 1
     assert _states(conn) == {1: db.MEDIA_UNSUPPORTED}
     assert (
         await media.run(conn, {DEFAULT_ACCOUNT: client}, _cfg(), SyncBudget(), retry_failed=True)
     ).requeued == 0
     assert _states(conn) == {1: db.MEDIA_UNSUPPORTED}, "still no extractor, still nothing to queue"
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("now readable")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("now readable")}, None))
     report = await media.run(
         conn, {DEFAULT_ACCOUNT: client}, _cfg(), SyncBudget(), retry_failed=True
     )
@@ -595,7 +605,9 @@ async def test_a_photo_is_read_by_the_registered_extractor(
     """The whole point, with the one call CI cannot make replaced: OCR text lands on the row."""
     db.upsert_chat(conn, _chat())
     db.upsert_messages(conn, [_message(CHAT_ID, 1, media_kind="photo")])
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": lambda path: f"read {path.name}"})
+    monkeypatch.setattr(
+        extract, "registry", lambda cfg: ({"photo": lambda path: f"read {path.name}"}, None)
+    )
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
         downloads={(CHAT_ID, 1): b"jpeg bytes"},
@@ -610,7 +622,7 @@ async def test_an_image_holding_no_text_is_extracted_not_failed(
 ) -> None:
     db.upsert_chat(conn, _chat())
     db.upsert_messages(conn, [_message(CHAT_ID, 1, media_kind="photo")])
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
         downloads={(CHAT_ID, 1): b"jpeg bytes"},
@@ -972,7 +984,7 @@ async def test_an_extract_error_out_of_the_registry_becomes_a_failed_row(
 
     db.upsert_chat(conn, _chat())
     db.upsert_messages(conn, [_pdf_row(CHAT_ID, 1)])
-    monkeypatch.setattr(extract, "registry", lambda: {"document": boom})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"document": boom}, None))
     report = await media.run(conn, {DEFAULT_ACCOUNT: _pdf_client(1)}, _cfg(), SyncBudget())
     assert report.failed == 1
 
@@ -1026,7 +1038,7 @@ async def test_ocr_text_reaches_the_closed_window_the_photo_sits_in(
     _synced(conn, [_text_row(1), photo, *(_text_row(i) for i in (3, 4, 5))], cfg)
     assert "[photo]" in _units(conn)[(1, 2, 3)]
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("ОТКРЫТО с 9:00")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("ОТКРЫТО с 9:00")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 2)]},
         downloads={(CHAT_ID, 2): b"jpeg bytes"},
@@ -1052,7 +1064,7 @@ async def test_one_batch_recuts_the_chat_once_not_once_per_message(
         return real(c, chat, config, rows)
 
     monkeypatch.setattr(units, "invalidate_units_for", counted)
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("read")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("read")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, i) for i in ids]},
         downloads={(CHAT_ID, i): b"jpeg bytes" for i in ids},
@@ -1077,7 +1089,7 @@ async def test_a_batch_that_read_nothing_recuts_nothing(
         return units.UnitDelta()
 
     monkeypatch.setattr(units, "invalidate_units_for", never)
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("never reached")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("never reached")}, None))
     client = _client(messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]})
     assert (await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())).failed == 1
     assert calls == []
@@ -1096,7 +1108,7 @@ async def test_a_chat_whose_row_is_gone_extracts_without_recutting(
     cfg = _cfg()
     _synced(conn, [_message(CHAT_ID, 1, media_kind="photo")], cfg)
     monkeypatch.setattr(db, "get_chat", lambda *_: None)
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("read anyway")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("read anyway")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
         downloads={(CHAT_ID, 1): b"jpeg bytes"},
@@ -1132,7 +1144,7 @@ async def test_the_extracted_text_reaches_msg_fts_and_anchors_the_hit(
     _synced(conn, rows, cfg)
     assert 4 not in _msg_fts(conn), "a caption-less photo has nothing to index yet"
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("ОТКРЫТО с 9:00")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("ОТКРЫТО с 9:00")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 4)]},
         downloads={(CHAT_ID, 4): b"jpeg bytes"},
@@ -1181,7 +1193,7 @@ async def test_a_sync_after_an_extraction_keeps_the_text_and_finds_nothing_to_re
         await sync.sync_all({DEFAULT_ACCOUNT: client}, conn, cfg, paths, SyncBudget())
     assert "[photo]" in _units(conn)[(1, 2, 3)]
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("ОТКРЫТО с 9:00")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("ОТКРЫТО с 9:00")}, None))
     assert (await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())).extracted == 1
     assert db.chats_with_unindexed(conn) == [], "no backlog is handed to the next sync"
 
@@ -1296,7 +1308,7 @@ async def test_ocr_on_a_comment_reaches_the_channels_post_thread(
     _channel_with_comments(conn, cfg)
     assert "[photo]" in _post_thread(conn)
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("ОТКРЫТО с 9:00")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("ОТКРЫТО с 9:00")}, None))
     client = _client(
         messages={GROUP_ID: [tl.photo_message(GROUP_ID, 2)]},
         downloads={(GROUP_ID, 2): b"jpeg bytes"},
@@ -1320,7 +1332,7 @@ async def test_a_photo_that_is_not_a_comment_costs_the_channel_nothing(
     sync.on_chat_synced(conn, group, cfg, db.upsert_messages(conn, [plain]))
     before = _post_thread(conn)
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("unrelated")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("unrelated")}, None))
     client = _client(
         messages={GROUP_ID: [tl.photo_message(GROUP_ID, 3)]},
         downloads={(GROUP_ID, 3): b"jpeg bytes"},
@@ -1342,7 +1354,7 @@ async def test_a_chat_with_no_units_keeps_the_flag_for_index_stranded(
     db.upsert_messages(conn, [_message(CHAT_ID, 1, media_kind="photo")])
     assert db.get_units(conn, CHAT_ID) == []
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("ОТКРЫТО")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("ОТКРЫТО")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
         downloads={(CHAT_ID, 1): b"jpeg bytes"},
@@ -1366,7 +1378,7 @@ async def test_a_row_a_window_holds_is_unflagged_even_when_nothing_changed(
     _synced(conn, [_message(CHAT_ID, 1, media_kind="photo")], cfg)
     before = _units(conn)
 
-    monkeypatch.setattr(extract, "registry", lambda: {"photo": _stub("")})
+    monkeypatch.setattr(extract, "registry", lambda cfg: ({"photo": _stub("")}, None))
     client = _client(
         messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
         downloads={(CHAT_ID, 1): b"jpeg bytes"},
@@ -1607,3 +1619,320 @@ async def test_a_rejected_session_names_its_account(
         await media.run(conn, {DEFAULT_ACCOUNT: home, WORK: work}, _cfg(), SyncBudget())
 
     assert raised.value.account == WORK
+
+
+# --- remote OCR --------------------------------------------------------------------------
+
+
+def _azure(monkeypatch: pytest.MonkeyPatch, *, confirmed: bool = True) -> Config:
+    """The real registry with remote OCR configured, on a host without Vision."""
+    monkeypatch.setattr(extract, "registry", REAL_REGISTRY)
+    monkeypatch.setattr(extract, "_ocr_unavailable", lambda: "no Vision here")
+    monkeypatch.setenv(AZURE_KEY_ENV, "test-ocr-key")
+    cfg = _cfg(
+        ocr_provider="azure",
+        ocr_endpoint="https://ocr.cognitiveservices.azure.com/",
+        ocr_api_key_env=AZURE_KEY_ENV,
+    )
+    if not confirmed:
+        return cfg
+    return with_consent(cfg, "ocr")
+
+
+def _service(
+    monkeypatch: pytest.MonkeyPatch, *answers: httpx.Response | Exception
+) -> list[httpx.Request]:
+    """Answers every OCR client in order, the last answer for ever; returns what was sent."""
+    requests: list[httpx.Request] = []
+    queue = list(answers)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        answer = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    _serve(monkeypatch, handle)
+    return requests
+
+
+def _serve(
+    monkeypatch: pytest.MonkeyPatch, handle: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Every OCR client is answered by ``handle``, with no waiting."""
+    monkeypatch.setattr(
+        remote,
+        "client",
+        lambda endpoint, env, auth, transport=None, **kwargs: REAL_CLIENT(
+            endpoint, env, auth, httpx.MockTransport(handle), **kwargs
+        ),
+    )
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+
+def _photos(conn: sqlite3.Connection, *chat_ids: int) -> FakeClient:
+    """Two photos in each chat, and a client holding them."""
+    for chat_id in chat_ids:
+        db.upsert_chat(conn, _chat(chat_id))
+        db.upsert_messages(conn, [_message(chat_id, i, media_kind="photo") for i in (1, 2)])
+    return _client(
+        messages={c: [tl.photo_message(c, i) for i in (1, 2)] for c in chat_ids},
+        downloads={(c, i): b"jpeg bytes" for c in chat_ids for i in (1, 2)},
+    )
+
+
+def _downloads(client: FakeClient) -> int:
+    return len([name for name, _ in client.calls if name == "download_media"])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [httpx.Response(401), httpx.Response(429, headers={"Retry-After": "900"}), httpx.Response(404)],
+)
+async def test_an_endpoint_failure_stops_photos_before_a_second_download(
+    conn: sqlite3.Connection,
+    scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: httpx.Response,
+) -> None:
+    client = _photos(conn, CHAT_ID, OTHER_ID)
+    cfg = _azure(monkeypatch)
+    requests = _service(monkeypatch, answer)
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert _downloads(client) == 1
+    assert len(requests) == 1
+    assert (report.extracted, report.failed, report.remaining, report.disabled) == (0, 0, 0, 0)
+    states = conn.execute("SELECT DISTINCT media_state FROM messages").fetchall()
+    assert [row[0] for row in states] == [db.MEDIA_DISABLED]
+    [warning] = report.warnings
+    assert "no more photos are read" in warning
+    assert list(scratch.iterdir()) == []
+
+
+async def test_what_was_read_before_an_endpoint_failure_is_kept(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    cfg = _azure(monkeypatch)
+    location = "https://ocr.cognitiveservices.azure.com/results/1"
+    _service(
+        monkeypatch,
+        httpx.Response(202, headers={"Operation-Location": location}),
+        httpx.Response(200, json={"status": "succeeded", "analyzeResult": {"content": "text"}}),
+        httpx.Response(403),
+    )
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert (report.extracted, report.remaining) == (1, 0)
+    assert _states(conn) == {1: db.MEDIA_EXTRACTED, 2: db.MEDIA_DISABLED}
+
+
+def _accepted() -> httpx.Response:
+    location = "https://ocr.cognitiveservices.azure.com/results/1"
+    return httpx.Response(202, headers={"Operation-Location": location})
+
+
+def _read_as(text: str) -> httpx.Response:
+    return httpx.Response(200, json={"status": "succeeded", "analyzeResult": {"content": text}})
+
+
+def _with_document(conn: sqlite3.Connection, client: FakeClient) -> None:
+    """A PDF after the two photos of :data:`CHAT_ID`, read locally."""
+    db.upsert_messages(
+        conn, [_message(CHAT_ID, 3, media_kind="document", media_filename="plan.pdf")]
+    )
+    client.messages[CHAT_ID].append(tl.document_message(CHAT_ID, 3, "plan.pdf"))
+    client.downloads[(CHAT_ID, 3)] = SAMPLE_PDF.read_bytes()
+
+
+async def test_documents_are_read_while_the_ocr_endpoint_is_down(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    _with_document(conn, client)
+    cfg = _azure(monkeypatch)
+    _service(monkeypatch, httpx.Response(401))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert (report.extracted, _downloads(client)) == (1, 2)
+    assert _states(conn) == {
+        1: db.MEDIA_DISABLED,
+        2: db.MEDIA_DISABLED,
+        3: db.MEDIA_EXTRACTED,
+    }
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [
+        [httpx.Response(500)] * 3,
+        [httpx.ReadTimeout("slow")] * 3,
+        [httpx.RemoteProtocolError("dropped")] * 3,
+        [httpx.Response(202)],
+    ],
+    ids=["5xx", "timeout", "broken off", "unusable answer"],
+)
+async def test_a_photo_the_endpoint_fails_on_is_marked_once_the_next_one_is_read(
+    conn: sqlite3.Connection,
+    scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: list[httpx.Response | Exception],
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    cfg = _azure(monkeypatch)
+    _service(monkeypatch, *failing, _accepted(), _read_as("text"))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert (report.extracted, report.failed, report.remaining) == (1, 1, 0)
+    assert _states(conn) == {1: db.MEDIA_FAILED, 2: db.MEDIA_EXTRACTED}
+    [warning] = report.warnings
+    assert "failed on a photo" in warning
+
+
+async def test_two_photos_failing_in_a_row_stop_photos_and_the_queue_still_moves(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID, OTHER_ID)
+    _with_document(conn, client)
+    cfg = _azure(monkeypatch)
+    requests = _service(monkeypatch, httpx.Response(500))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert len(requests) == 6  # three tries for each of the two photos
+    assert (report.extracted, report.failed, report.remaining) == (1, 1, 0)
+    states = [row[0] for row in conn.execute("SELECT media_state FROM messages ORDER BY id")]
+    assert states.count(db.MEDIA_FAILED) == 1 and states.count(db.MEDIA_DISABLED) == 3
+
+    # the next run starts past the photo marked failed
+    _service(monkeypatch, _accepted(), _read_as("text"), _accepted(), _read_as("text"))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, _azure(monkeypatch), SyncBudget())
+    assert report.requeued == 3 and report.extracted >= 1
+
+
+async def test_a_lone_failing_photo_is_tried_again_by_the_next_run(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db.upsert_chat(conn, _chat(CHAT_ID))
+    db.upsert_messages(conn, [_message(CHAT_ID, 1, media_kind="photo")])
+    client = _client(
+        messages={CHAT_ID: [tl.photo_message(CHAT_ID, 1)]},
+        downloads={(CHAT_ID, 1): b"jpeg bytes"},
+    )
+    cfg = _azure(monkeypatch)
+    _service(monkeypatch, httpx.Response(500))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert (report.failed, _states(conn)) == (0, {1: db.MEDIA_DISABLED})
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert report.requeued == 1
+
+
+async def test_photos_wait_when_ocr_is_off_while_azure_cannot_be_used(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    cfg = _azure(monkeypatch, confirmed=False)
+    off = dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr=False))
+    await media.run(conn, {DEFAULT_ACCOUNT: client}, off, SyncBudget())
+    assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
+
+
+async def test_an_unreadable_photo_fails_alone(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    cfg = _azure(monkeypatch)
+    _service(monkeypatch, httpx.Response(400))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert (report.failed, _downloads(client), report.warnings) == (2, 2, [])
+
+
+async def test_photos_wait_while_remote_ocr_is_not_confirmed(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parked as disabled: confirming is all they wait for, with no --retry-failed."""
+    client = _photos(conn, CHAT_ID)
+    requests = _service(monkeypatch, httpx.Response(400))
+    cfg = _azure(monkeypatch, confirmed=False)
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert (client.calls, requests) == ([], [])
+    assert (report.unsupported, report.disabled, report.remaining) == (0, 0, 0)
+    assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
+    [warning] = report.warnings
+    assert "models remote --ocr" in warning and "2 photos wait" in warning
+    [again] = (await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())).warnings
+    assert again == warning
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, _azure(monkeypatch), SyncBudget())
+    assert (report.requeued, report.failed) == (2, 2)
+
+
+async def test_a_confirmation_withdrawn_between_photos_stops_the_pass(
+    conn: sqlite3.Connection,
+    scratch: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    paths = Paths.under(tmp_path / "home")
+    config.save(_azure(monkeypatch), paths)
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return _read_as("text")
+        config.update(
+            paths,
+            lambda c: dataclasses.replace(c, media=dataclasses.replace(c.media, ocr_consent="")),
+        )
+        return _accepted()
+
+    _serve(monkeypatch, handle)
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, config.load(paths), SyncBudget())
+
+    # the photo already submitted is read; the next one is never sent
+    assert [request.method for request in requests] == ["POST", "GET"]
+    assert (report.extracted, report.remaining) == (1, 0)
+    [warning] = report.warnings
+    assert "confirmation was withdrawn" in warning and "models remote --ocr" in warning
+
+
+@pytest.mark.parametrize(
+    ("ocr", "pending", "warned"), [(True, True, True), (True, False, False), (False, True, False)]
+)
+async def test_vision_stands_in_for_azure_and_says_so_while_photos_wait(
+    conn: sqlite3.Connection,
+    scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ocr: bool,
+    pending: bool,
+    warned: bool,
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    if not pending:
+        conn.execute("UPDATE messages SET media_state = ?", (db.MEDIA_EXTRACTED,))
+    cfg = _azure(monkeypatch, confirmed=False)
+    cfg = dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr=ocr))
+    monkeypatch.setattr(extract, "_ocr_unavailable", lambda: None)
+    monkeypatch.setattr(extract, "ocr_image", lambda path: "read by Vision")
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+
+    assert report.extracted == (2 if ocr and pending else 0)
+    assert any("macOS Vision instead" in w for w in report.warnings) is warned
+
+
+async def test_photos_held_while_azure_was_off_limits_stay_held_while_ocr_is_off(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    cfg = _azure(monkeypatch, confirmed=False)
+    await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
+    off = dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr=False))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, off, SyncBudget())
+    assert (report.requeued, report.extracted) == (0, 0)
+    assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
+    _service(monkeypatch, _accepted(), _read_as("text"), _accepted(), _read_as("text"))
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, _azure(monkeypatch), SyncBudget())
+
+    assert (report.requeued, report.extracted) == (2, 2)

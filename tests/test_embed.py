@@ -1,14 +1,18 @@
+import json
 import logging
 import math
 import sys
 import threading
 import types
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
-from grepogram import embed
+from grepogram import embed, remote
 from grepogram.embed import (
     BATCH_SIZE,
     DEFAULT_MAX_SEQ_LENGTH,
@@ -17,6 +21,7 @@ from grepogram.embed import (
     Embedder,
     FakeEmbedder,
     ModelUnavailable,
+    OpenAIEmbedder,
     as_rows,
     fake_models_enabled,
     load_embedder,
@@ -24,7 +29,9 @@ from grepogram.embed import (
     not_cached,
     resolve_device,
 )
-from grepogram.models import Config, ModelsCfg
+from grepogram.models import Config, ModelsCfg, SyncEmbedder
+from grepogram.remote import RemoteError
+from tests.fakes import with_consent
 
 RU_BANK = "Открыл счёт в банке Galicia без DNI, только с паспортом"
 RU_BANK_INFLECTED = "открываю счета в банках без dni по паспорту"
@@ -572,3 +579,482 @@ def test_tmp_home_selects_the_fake(tmp_home: object) -> None:
 
 def test_fake_features_keep_two_letter_tokens_and_drop_single_letters() -> None:
     assert FakeEmbedder().features("go a to") == ["go", "to"]
+
+
+# --- OpenAIEmbedder --------------------------------------------------------------------------
+
+KEY_ENV = "GREPOGRAM_TEST_KEY"
+KEY = "test-key-value"
+SECRET_TEXT = "встречаемся у банка в пять"
+
+
+UNCONFIRMED = Config(
+    models=ModelsCfg(
+        embed="text-embedding-test",
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/openai/v1",
+        embed_api_key_env=KEY_ENV,
+        embed_dim=2,
+    )
+)
+CONFIRMED = with_consent(UNCONFIRMED, "embed")
+
+
+@pytest.fixture
+def key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    monkeypatch.setenv(KEY_ENV, KEY)
+
+
+class Endpoint:
+    """Records requests; answers ``[i + 1, 0]``-like vectors, or ``answer`` when one is given."""
+
+    def __init__(self, answer: object = None, raw: bytes | None = None) -> None:
+        self.answer = answer
+        self.raw = raw
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.raw is not None:
+            return httpx.Response(200, content=self.raw)
+        if self.answer is not None:
+            return httpx.Response(200, json=self.answer)
+        texts = json.loads(request.content)["input"]
+        data = [{"index": i, "embedding": [3, 4 + i]} for i in range(len(texts))]
+        return httpx.Response(200, json={"data": data[::-1]})
+
+    def embedder(self, cfg: Config = CONFIRMED) -> OpenAIEmbedder:
+        return OpenAIEmbedder(cfg, transport=httpx.MockTransport(self))
+
+
+def item(index: object, vector: object = None) -> dict[str, object]:
+    return {"index": index, "embedding": [1.0, 0.0] if vector is None else vector}
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_embed_orders_by_index_and_normalizes() -> None:
+    endpoint = Endpoint()
+    embedder = endpoint.embedder()
+    assert isinstance(embedder, Embedder)
+    assert (embedder.name, embedder.dim) == ("text-embedding-test", 2)
+    vectors = embedder.embed(["first", "second"])
+    assert vectors == [pytest.approx([0.6, 0.8]), pytest.approx(normalize([3.0, 5.0]))]
+    (request,) = endpoint.requests
+    assert str(request.url) == "https://api.example.com/openai/v1/embeddings"
+    assert request.headers["Authorization"] == f"Bearer {KEY}"
+    assert json.loads(request.content) == {
+        "model": "text-embedding-test",
+        "input": ["first", "second"],
+    }
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_embed_query_is_the_single_vector() -> None:
+    assert Endpoint().embedder().embed_query("hello") == pytest.approx([0.6, 0.8])
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_sends_dimensions_only_when_asked() -> None:
+    endpoint = Endpoint()
+    cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, embed_send_dimensions=True))
+    endpoint.embedder(cfg).embed_query("hello")
+    assert json.loads(endpoint.requests[0].content)["dimensions"] == 2
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_empty_input_makes_no_request() -> None:
+    endpoint = Endpoint()
+    assert endpoint.embedder().embed([]) == []
+    assert endpoint.requests == []
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param([], "no list", id="not-an-object"),
+        pytest.param({"data": SECRET_TEXT}, "no list", id="data-not-a-list"),
+        pytest.param({"data": [item(0)]}, "1 vectors for 2 texts", id="too-few"),
+        pytest.param({"data": [item(0), item(1), item(2)]}, "3 vectors", id="too-many"),
+        pytest.param({"data": [item(0), item(0)]}, "index", id="duplicate-index"),
+        pytest.param({"data": [item(0), {"embedding": [1, 0]}]}, "index", id="missing-index"),
+        pytest.param({"data": [item(0), item(2)]}, "index", id="index-out-of-range"),
+        pytest.param({"data": [item(0), item(True)]}, "index", id="boolean-index"),
+        pytest.param({"data": [item(0), SECRET_TEXT]}, "index", id="item-not-an-object"),
+        pytest.param({"data": [item(0), item(1, [1.0])]}, "width 1, expected 2", id="width"),
+        pytest.param(
+            {"data": [item(0), item(1, "base64")]}, "not a list of numbers", id="a-string"
+        ),
+        pytest.param(
+            {"data": [item(0), item(1, [1.0, SECRET_TEXT])]}, "not a list", id="non-numeric"
+        ),
+        pytest.param({"data": [item(0), item(1, [1.0, True])]}, "not a list", id="boolean"),
+        pytest.param({"data": [item(0), item(1, [1e200, 0])]}, "not finite", id="overflow"),
+    ],
+)
+def test_openai_refuses_a_malformed_answer(answer: object, reason: str) -> None:
+    with pytest.raises(RemoteError, match=reason) as info:
+        Endpoint(answer=answer).embedder().embed(["one", "two"])
+    assert info.value.host == "api.example.com"
+    assert SECRET_TEXT not in str(info.value)
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1" + "0" * 400])
+def test_openai_refuses_a_non_finite_value(value: str) -> None:
+    raw = f'{{"data": [{{"index": 0, "embedding": [1, {value}]}}]}}'.encode()
+    with pytest.raises(RemoteError, match="not finite"):
+        Endpoint(raw=raw).embedder().embed_query("one")
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_query_and_background_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    budgets: list[remote.RequestBudget] = []
+
+    def request(
+        client: object, method: str, path: str, *, budget: remote.RequestBudget, json: object
+    ) -> httpx.Response:
+        budgets.append(budget)
+        return httpx.Response(200, json={"data": [item(0)]}, extensions={"took": 0.0})
+
+    monkeypatch.setattr(remote, "request", request)
+    embedder = Endpoint().embedder()
+    embedder.embed_query("q")
+    embedder.embed(["d"])
+    assert budgets == [remote.QUERY_BUDGET, remote.BACKGROUND_BUDGET]
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_is_closed_only_once_nothing_holds_it() -> None:
+    embedder = Endpoint().embedder()
+    client = embedder._client
+    assert not client.is_closed
+    del embedder
+    assert client.is_closed
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        pytest.param(UNCONFIRMED, id="never-confirmed"),
+        pytest.param(
+            replace(CONFIRMED, models=replace(CONFIRMED.models, embed="another-model")),
+            id="model-changed",
+        ),
+    ],
+)
+def test_load_embedder_refuses_an_unconfirmed_remote(cfg: Config) -> None:
+    with pytest.raises(ModelUnavailable, match="grepogram models remote --embed"):
+        load_embedder(cfg)
+
+
+@pytest.mark.usefixtures("key")
+def test_load_embedder_returns_the_confirmed_remote_without_torch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    assert isinstance(load_embedder(CONFIRMED), OpenAIEmbedder)
+
+
+@pytest.mark.usefixtures("key")
+def test_load_embedder_without_the_key_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(KEY_ENV)
+    with pytest.raises(ModelUnavailable, match="models.embed_api_key_env"):
+        load_embedder(CONFIRMED)
+
+
+@pytest.mark.usefixtures("key")
+def test_load_embedder_without_a_width() -> None:
+    cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, embed_dim=0))
+    with pytest.raises(ModelUnavailable, match="embed_dim"):
+        load_embedder(cfg)
+
+
+# --- query and sync embedders -----------------------------------------------------------------
+
+LOCAL_ONNX = Config(models=ModelsCfg(query_provider="local", local_backend="onnx"))
+
+
+def test_the_query_embedder_is_the_bulk_one_for_same_and_for_the_same_torch_model() -> None:
+    for models in (ModelsCfg(), ModelsCfg(query_provider="local")):
+        assert embed.query_is_bulk(models)
+        assert isinstance(embed.load_query_embedder(Config(models=models)), FakeEmbedder)
+
+
+def test_a_different_local_copy_is_a_query_embedder() -> None:
+    loaded = embed.load_query_embedder(LOCAL_ONNX)
+    assert isinstance(loaded, embed.QueryEmbedder)
+    assert loaded.sample_chars == LOCAL_ONNX.models.max_seq_length
+
+
+@pytest.mark.parametrize("sync_embedder, wrapped", [("bulk", False), ("query", True)])
+def test_the_sync_embedder_follows_the_setting(sync_embedder: SyncEmbedder, wrapped: bool) -> None:
+    models = replace(LOCAL_ONNX.models, sync_embedder=sync_embedder)
+    loaded = embed.load_sync_embedder(Config(models=models))
+    assert isinstance(loaded, embed.QueryEmbedder) is wrapped
+
+
+def test_a_local_query_embedder_never_reaches_the_remote_one(
+    monkeypatch: pytest.MonkeyPatch, stubs: Install
+) -> None:
+    stubs()
+    monkeypatch.setattr(embed, "OpenAIEmbedder", None)
+    models = replace(CONFIRMED.models, query_provider="local")
+    loaded = embed.load_query_embedder(Config(models=models))
+    assert isinstance(loaded, embed.QueryEmbedder)
+    assert isinstance(loaded.inner, BgeM3Embedder)
+
+
+def test_the_query_settings_follow_both_sides_and_the_onnx_file(tmp_path: Path) -> None:
+    file = tmp_path / "model.onnx"
+    file.write_bytes(b"one")
+    models = replace(LOCAL_ONNX.models, onnx_file=str(file))
+    first = embed.parity_settings(Config(models=models))
+    file.write_bytes(b"another")
+    assert embed.parity_settings(Config(models=models)) != first
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"embed": "another"},
+        {"device": "cpu"},
+        {"max_seq_length": 64},
+        {"local_backend": "torch"},
+        {"onnx_file": "other.onnx"},
+        {"embed_provider": "openai"},
+        {"embed_endpoint": "https://other.example.com/v1"},
+        {"embed_dim": 8},
+        {"embed_send_dimensions": True},
+    ],
+    ids=lambda changes: next(iter(changes)),
+)
+def test_the_query_settings_follow_every_field(changes: dict[str, Any]) -> None:
+    changed = Config(models=replace(LOCAL_ONNX.models, **changes))
+    assert embed.parity_settings(changed) != embed.parity_settings(LOCAL_ONNX)
+
+
+class _Node:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _Tensor:
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = rows
+        self.ndim = 3
+
+    def __getitem__(self, key: object) -> "_Tensor":
+        first = _Tensor([row[0] for row in self.rows])
+        first.ndim = 2
+        return first
+
+    def tolist(self) -> list[Any]:
+        return self.rows
+
+
+def _onnx_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[Any],
+    outputs: tuple[str, ...] = ("token_embeddings",),
+) -> None:
+    class Session:
+        def __init__(self, path: str, providers: list[str]) -> None:
+            calls.append(("session", path, providers))
+
+        def get_inputs(self) -> list[_Node]:
+            return [_Node("input_ids")]
+
+        def get_outputs(self) -> list[_Node]:
+            return [_Node(name) for name in outputs]
+
+        def run(self, names: list[str], feed: dict[str, Any]) -> list[_Tensor]:
+            calls.append(("run", names, sorted(feed)))
+            return [_Tensor([[[3.0, 4.0], [9.0, 9.0]] for _ in feed["input_ids"]])]
+
+    class Tokenizer:
+        @staticmethod
+        def from_pretrained(path: str, local_files_only: bool) -> Callable[..., dict[str, Any]]:
+            calls.append(("tokenizer", path, local_files_only))
+
+            def encode(texts: list[str], **kwargs: Any) -> dict[str, Any]:
+                calls.append(("encode", kwargs))
+                return {"input_ids": texts, "token_type_ids": texts}
+
+            return encode
+
+    runtime = types.ModuleType("onnxruntime")
+    runtime.InferenceSession = Session  # type: ignore[attr-defined]
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Tokenizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+
+def test_onnx_runs_an_absolute_file_with_cls_pooling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[Any] = []
+    _onnx_modules(monkeypatch, calls)
+    file = tmp_path / "model_qint8.onnx"
+    file.touch()
+    loaded = embed.OnnxEmbedder("BAAI/bge-m3", str(file))
+    assert (loaded.name, loaded.dim) == ("BAAI/bge-m3", 2)
+    assert loaded.embed(["a", "b"]) == [[0.6, 0.8], [0.6, 0.8]]
+    assert calls[0] == ("tokenizer", str(tmp_path), True)
+    assert calls[1] == ("session", str(file), [embed.ONNX_PROVIDER])
+    assert calls[-1] == ("run", ["token_embeddings"], ["input_ids"])
+
+
+def test_onnx_without_the_extra_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    with pytest.raises(ModelUnavailable, match="install the onnx extra"):
+        embed.OnnxEmbedder("BAAI/bge-m3", "")
+
+
+def test_onnx_never_exports_a_missing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[Any] = []
+    _onnx_modules(monkeypatch, calls)
+    with pytest.raises(ModelUnavailable, match="is not a file"):
+        embed.OnnxEmbedder("BAAI/bge-m3", str(tmp_path / "absent.onnx"))
+    with pytest.raises(ModelUnavailable, match="has no file"):
+        embed.OnnxEmbedder(str(tmp_path), "onnx/absent.onnx")
+    assert calls == []
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_onnx_reads_the_cache_first_and_downloads_only_what_it_needs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline: bool
+) -> None:
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    if offline:
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    asked: list[tuple[bool, list[str]]] = []
+
+    def snapshot_download(model_id: str, local_files_only: bool, allow_patterns: list[str]) -> str:
+        asked.append((local_files_only, allow_patterns))
+        if not local_files_only:
+            (tmp_path / "onnx").mkdir()
+            (tmp_path / "onnx" / "model.onnx").touch()
+        return str(tmp_path)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    _onnx_modules(monkeypatch, [])
+    if offline:
+        with pytest.raises(ModelUnavailable, match="has no file"):
+            embed.OnnxEmbedder("org/model", "")
+        assert [local for local, _ in asked] == [True]
+    else:
+        assert embed.OnnxEmbedder("org/model", "").dim == 2
+        assert [local for local, _ in asked] == [True, False]
+        assert asked[0][1] == ["onnx/*"]
+
+
+def _batched(batch: int) -> Config:
+    return replace(CONFIRMED, models=replace(CONFIRMED.models, embed_batch=batch))
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_splits_a_call_into_requests_of_embed_batch() -> None:
+    endpoint = Endpoint()
+    vectors = endpoint.embedder(_batched(2)).embed(["a", "b", "c", "d", "e"])
+    assert [json.loads(r.content)["input"] for r in endpoint.requests] == [
+        ["a", "b"],
+        ["c", "d"],
+        ["e"],
+    ]
+    first, second = normalize([3.0, 4.0]), normalize([3.0, 5.0])
+    assert vectors == [pytest.approx(v) for v in (first, second, first, second, first)]
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_default_batch_fits_a_default_tei_server() -> None:
+    endpoint = Endpoint()
+    endpoint.embedder().embed([str(i) for i in range(70)])
+    assert [len(json.loads(r.content)["input"]) for r in endpoint.requests] == [32, 32, 6]
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_a_failed_request_fails_the_whole_call() -> None:
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) > 1:
+            return httpx.Response(413)
+        return httpx.Response(200, json={"data": [item(0)]})
+
+    embedder = OpenAIEmbedder(_batched(1), transport=httpx.MockTransport(answer))
+    with pytest.raises(RemoteError, match="413"):
+        embedder.embed(["a", "b", "c"])
+    assert len(requests) == 2
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_cuts_each_text_to_four_characters_a_token() -> None:
+    endpoint = Endpoint()
+    cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, max_seq_length=10))
+    embedder = endpoint.embedder(cfg)
+    embedder.embed(["я" * 500, "short"])
+    embedder.embed_query("q" * 500)
+    sent = [json.loads(r.content)["input"] for r in endpoint.requests]
+    assert sent == [["я" * 40, "short"], ["q" * 40]]
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("vector", [[0, 0], [1e-300, 0]])
+def test_openai_refuses_an_all_zero_vector(vector: list[float]) -> None:
+    with pytest.raises(RemoteError, match="all zeros"):
+        Endpoint({"data": [item(0, vector)]}).embedder().embed(["text"])
+
+
+def test_onnx_asks_for_a_folder_for_a_repository_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.ModuleType("huggingface_hub"))
+    with pytest.raises(ModelUnavailable, match="absolute path"):
+        embed.onnx_location("org/model", "model.onnx", local=True)
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_sends_the_key_the_way_embed_auth_says() -> None:
+    endpoint = Endpoint()
+    cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, embed_auth="api-key"))
+    endpoint.embedder(cfg).embed_query("hello")
+    assert endpoint.requests[0].headers["api-key"] == KEY
+    assert "Authorization" not in endpoint.requests[0].headers
+
+
+def test_onnx_truncates_and_takes_the_sentence_embedding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[Any] = []
+    _onnx_modules(monkeypatch, calls, outputs=("token_embeddings", "sentence_embedding"))
+    file = tmp_path / "model.onnx"
+    file.touch()
+    embed.OnnxEmbedder("BAAI/bge-m3", str(file), 77).embed(["a"])
+    assert ("encode", {"truncation": True, "max_length": 77}) in [
+        (name, {key: rest[0][key] for key in ("truncation", "max_length")})
+        for name, *rest in calls
+        if name == "encode"
+    ]
+    assert calls[-1][:2] == ("run", ["sentence_embedding"])
+
+
+def test_the_loader_hands_onnx_the_configured_file_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    built: list[tuple[Any, ...]] = []
+
+    class Onnx(FakeEmbedder):
+        def __init__(self, *args: Any) -> None:
+            super().__init__()
+            built.append(args)
+
+    monkeypatch.setattr(embed, "OnnxEmbedder", Onnx)
+    models = replace(LOCAL_ONNX.models, onnx_file="int8/model.onnx", max_seq_length=77)
+    embed.load_query_embedder(Config(models=models))
+    assert built == [(models.embed, "int8/model.onnx", 77)]
