@@ -5,16 +5,21 @@ round-trip cases; the ``_write_*`` helpers build the oversized and malformed fil
 should not be. Nothing here downloads anything.
 """
 
+import dataclasses
 import importlib.util
+import json
 import logging
 import sys
+import time
 import zipfile
 from pathlib import Path
 
+import httpx
 import pytest
 
-from grepogram import extract
+from grepogram import extract, remote
 from grepogram.extract import EXTRACT_MAX_CHARS, ExtractError
+from grepogram.models import Config, MediaCfg
 from tests.fakes import FakeClient, make_message
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -598,12 +603,12 @@ def test_the_cap_leaves_a_short_text_exactly_as_it_is() -> None:
 
 def test_registry_maps_document(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(extract, "_documents_available", lambda: True)
-    assert extract.registry()["document"] is extract.extract_document
+    assert extract.registry(Config())["document"] is extract.extract_document
 
 
 def test_registry_leaves_the_kinds_with_no_extractor_out() -> None:
     """An absent kind is marked unsupported by the pass; voice and video notes wait for v0.3.0."""
-    built = extract.registry()
+    built = extract.registry(Config())
     assert "voice" not in built
     assert "video_note" not in built
     assert "video" not in built
@@ -611,7 +616,7 @@ def test_registry_leaves_the_kinds_with_no_extractor_out() -> None:
 
 def test_registry_maps_photo_where_vision_can_run(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(extract, "_ocr_unavailable", lambda: None)
-    assert extract.registry()["photo"] is extract.ocr_image
+    assert extract.registry(Config())["photo"] is extract.ocr_image
 
 
 def test_registry_drops_photo_where_vision_cannot(
@@ -620,7 +625,7 @@ def test_registry_drops_photo_where_vision_cannot(
     """Unmapped, so the pass parks photos as unsupported — and one debug line says why."""
     monkeypatch.setattr(extract, "_ocr_unavailable", lambda: "macOS Vision needs darwin, not linux")
     with caplog.at_level(logging.DEBUG, logger="grepogram.extract"):
-        built = extract.registry()
+        built = extract.registry(Config())
     assert "photo" not in built
     assert "no OCR extractor: macOS Vision needs darwin, not linux" in caplog.text
 
@@ -630,15 +635,15 @@ def test_registry_drops_documents_when_the_libraries_are_absent(
 ) -> None:
     monkeypatch.setattr(extract, "_documents_available", lambda: False)
     monkeypatch.setattr(extract, "_ocr_unavailable", lambda: "no Vision here")
-    assert extract.registry() == {}
+    assert extract.registry(Config()) == {}
 
 
 def test_registry_is_derived_on_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """An import-time constant could not answer differently after the environment changes."""
     monkeypatch.setattr(extract, "_documents_available", lambda: True)
-    assert "document" in extract.registry()
+    assert "document" in extract.registry(Config())
     monkeypatch.setattr(extract, "_documents_available", lambda: False)
-    assert "document" not in extract.registry()
+    assert "document" not in extract.registry(Config())
 
 
 def test_documents_are_available_when_either_library_imports(
@@ -718,3 +723,205 @@ async def test_fake_download_media_raises_a_registered_error(tmp_path: Path) -> 
     client = FakeClient(downloads={(CHAT_ID, 3): OSError("disk full")})
     with pytest.raises(OSError, match="disk full"):
         await client.download_media(make_message(CHAT_ID, 3, "photo"), file=tmp_path / "3.pdf")
+
+
+# --- remote OCR ----------------------------------------------------------------------------------
+
+AZURE = "https://ocr.cognitiveservices.azure.com/"
+AZURE_KEY_ENV = "GREPOGRAM_TEST_OCR_KEY"
+OPERATION = f"{AZURE}documentintelligence/documentModels/prebuilt-read/analyzeResults/abc"
+OPERATION_URL = f"{OPERATION}?api-version=2024-11-30"
+SUCCEEDED = (FIXTURES / "remote" / "azure_read_succeeded.json").read_text("utf-8")
+
+
+class _Clock:
+    """Stands in for ``time``: sleeping moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class _Service:
+    """Answers in order, the last answer for ever."""
+
+    def __init__(self, *answers: httpx.Response) -> None:
+        self.answers = list(answers)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+def _accepted(location: str = OPERATION_URL, **headers: str) -> httpx.Response:
+    return httpx.Response(202, headers={"Operation-Location": location, **headers})
+
+
+def _running(**headers: str) -> httpx.Response:
+    return httpx.Response(200, json={"status": "running"}, headers=headers)
+
+
+def _done(content: str | None = None) -> httpx.Response:
+    body = json.loads(SUCCEEDED)
+    if content is not None:
+        body["analyzeResult"]["content"] = content
+    return httpx.Response(200, json=body)
+
+
+def _azure_cfg(*, confirmed: bool = True) -> Config:
+    cfg = Config(media=MediaCfg(ocr_provider="azure", ocr_endpoint=AZURE))
+    cfg = dataclasses.replace(
+        cfg, media=dataclasses.replace(cfg.media, ocr_api_key_env=AZURE_KEY_ENV)
+    )
+    if not confirmed:
+        return cfg
+    value = remote.consent_value(cfg, "ocr")
+    return dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr_consent=value))
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(time, "monotonic", fake.monotonic)
+    monkeypatch.setattr(time, "sleep", fake.sleep)
+    return fake
+
+
+@pytest.fixture
+def photo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv(AZURE_KEY_ENV, "test-ocr-key")
+    path = tmp_path / "-100_1"
+    path.write_bytes(b"jpeg bytes")
+    return path
+
+
+def _read(path: Path, service: _Service) -> str:
+    return extract.AzureReader(_azure_cfg(), httpx.MockTransport(service)).azure_read(path)
+
+
+def test_azure_read_submits_polls_and_returns_the_text(photo: Path, clock: _Clock) -> None:
+    service = _Service(_accepted(**{"Retry-After": "3"}), _running(), _done())
+    assert _read(photo, service) == "КОНСУЛЬСТВО\nОТКРЫТО с 9:00"
+    submit, first, second = service.requests
+    assert submit.method == "POST"
+    assert str(submit.url) == (
+        f"{AZURE}documentintelligence/documentModels/prebuilt-read:analyze?api-version=2024-11-30"
+    )
+    assert json.loads(submit.content) == {"base64Source": "anBlZyBieXRlcw=="}
+    assert [str(first.url), str(second.url)] == [OPERATION_URL, OPERATION_URL]
+    assert {r.headers["Ocp-Apim-Subscription-Key"] for r in service.requests} == {"test-ocr-key"}
+    assert clock.slept == [3.0, extract.POLL_S]
+
+
+def test_azure_read_caps_the_text(photo: Path, clock: _Clock) -> None:
+    text = _read(photo, _Service(_accepted(), _done("ы" * (EXTRACT_MAX_CHARS + 50))))
+    assert text == "ы" * EXTRACT_MAX_CHARS
+
+
+def test_azure_read_gives_up_on_a_photo_that_is_never_done(photo: Path, clock: _Clock) -> None:
+    service = _Service(_accepted(), _running())
+    with pytest.raises(ExtractError, match="was not read within"):
+        _read(photo, service)
+    assert sum(clock.slept) <= extract.POLL_LIMIT_S
+    assert len(service.requests) == 1 + len(clock.slept)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        (httpx.Response(400, json={"error": {"code": "InvalidRequest"}}),),
+        (httpx.Response(413),),
+        (
+            _accepted(),
+            httpx.Response(
+                200,
+                json={
+                    "status": "failed",
+                    "error": {"code": "InvalidContent", "message": "secret words"},
+                },
+            ),
+        ),
+    ],
+)
+def test_azure_read_fails_one_file_only(
+    photo: Path, clock: _Clock, answers: tuple[httpx.Response, ...]
+) -> None:
+    with pytest.raises(ExtractError) as caught:
+        _read(photo, _Service(*answers))
+    assert "secret words" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("answers", "error"),
+    [
+        ((httpx.Response(401),), remote.RemoteAuthError),
+        ((httpx.Response(429, headers={"Retry-After": "900"}),), remote.RemoteQuotaError),
+        ((httpx.Response(500),), remote.RemoteError),
+        ((httpx.Response(404),), remote.RemoteError),
+        ((httpx.Response(202),), remote.RemoteError),
+        ((_accepted(), httpx.Response(200, json={"status": "odd"})), remote.RemoteError),
+    ],
+)
+def test_azure_read_raises_what_is_the_endpoints_fault(
+    photo: Path,
+    clock: _Clock,
+    answers: tuple[httpx.Response, ...],
+    error: type[remote.RemoteError],
+) -> None:
+    with pytest.raises(error):
+        _read(photo, _Service(*answers))
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://evil.example.com/documentintelligence/analyzeResults/abc",
+        "http://ocr.cognitiveservices.azure.com/documentintelligence/analyzeResults/abc",
+        "https://ocr.cognitiveservices.azure.com:8443/analyzeResults/abc",
+        "https://ocr.cognitiveservices.azure.com@evil.example.com/analyzeResults/abc",
+        "/documentintelligence/analyzeResults/abc",
+    ],
+)
+def test_azure_read_never_takes_the_key_to_another_origin(
+    photo: Path, clock: _Clock, location: str
+) -> None:
+    service = _Service(_accepted(location), _done())
+    with pytest.raises(remote.RemoteError):
+        _read(photo, service)
+    assert len(service.requests) == 1
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_registry_reads_photos_with_azure_once_confirmed(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    monkeypatch.setenv(AZURE_KEY_ENV, "test-ocr-key")
+    monkeypatch.setattr(sys, "platform", platform)
+    problems: list[str] = []
+    built = extract.registry(_azure_cfg(), problems)
+    assert built["photo"].__name__ == "azure_read"
+    assert problems == []
+
+
+@pytest.mark.parametrize("vision", [True, False])
+def test_registry_falls_back_while_azure_cannot_be_used(
+    monkeypatch: pytest.MonkeyPatch, vision: bool
+) -> None:
+    monkeypatch.setenv(AZURE_KEY_ENV, "test-ocr-key")
+    monkeypatch.setattr(extract, "_ocr_unavailable", lambda: None if vision else "no Vision")
+    problems: list[str] = []
+    built = extract.registry(_azure_cfg(confirmed=False), problems)
+    assert built.get("photo") is (extract.ocr_image if vision else None)
+    assert "models remote --ocr" in problems[0]
+    monkeypatch.delenv(AZURE_KEY_ENV)
+    problems.clear()
+    extract.registry(_azure_cfg(), problems)
+    assert AZURE_KEY_ENV in problems[0]

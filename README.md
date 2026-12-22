@@ -413,6 +413,15 @@ than failing the whole request over a language the system does not know. Where a
 missing nothing breaks — the media is parked as "no extractor here" and `--retry-failed` picks it
 up once the extra is installed.
 
+**Remote OCR.** With `[media] ocr_provider = "azure"`, an `ocr_endpoint`, the key's variable and a
+confirmation (`grepogram models remote --ocr`), photos are read by Azure AI Document Intelligence
+(`prebuilt-read`) instead, on any platform; the service detects the language itself. While it is
+not confirmed or its key is not set, macOS Vision reads the photos where it can, and elsewhere
+they stay pending, with a warning, until it is usable. A photo the service cannot read is "could
+not be read". A failure of the endpoint itself (the key, the quota, no connection) stops the whole
+`extract` run before anything more is downloaded, and leaves what is left pending. Photos already
+parked as "no extractor here" need `--retry-failed`.
+
 Every message with media carries a state, and `grepogram extract` reports them:
 
 | state | what it means | what to do about it |

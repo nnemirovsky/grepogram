@@ -8,7 +8,9 @@ build cannot read at all (``db.MEDIA_UNSUPPORTED``) rather than a failure to ret
 The registry is **derived on every call, never frozen at import**. What a kind maps to is a
 property of the environment: ``pypdf`` and ``python-docx`` come with the ``media`` extra, and OCR
 needs macOS and ``pyobjc-framework-Vision``. An installation without them registers less and the
-pass parks that media as unsupported; nothing raises and nothing is lost.
+pass parks that media as unsupported; nothing raises and nothing is lost. With
+``[media] ocr_provider = "azure"``, confirmed, photos are read by Azure AI Document Intelligence
+instead (:class:`AzureReader`), on any platform.
 
 ``MediaKind`` has a single ``document`` member for both PDF and DOCX (``sync.document_kind``
 maps them together), so the document entry is itself a dispatcher: the extension of the
@@ -19,14 +21,22 @@ holding a PDF is a mislabelled file, not a DOCX to feed to ``python-docx``.
 whisper.cpp transcription is on the roadmap.
 """
 
+import base64
 import importlib.util
 import logging
+import re
 import sys
+import time
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from grepogram.models import MediaKind
+from grepogram import remote
+from grepogram.models import Config, MediaKind
+
+if TYPE_CHECKING:
+    import httpx
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +66,20 @@ newer than the fast one's (Russian arrived in macOS 15), so the request carries 
 ``supportedRecognitionLanguages`` by :func:`_requested_languages`.
 """
 
+_ANALYZE_PATH = (
+    f"documentintelligence/documentModels/{remote.OCR_MODEL}:analyze?api-version=2024-11-30"
+)
+"""Document Intelligence v4.0. No ``locale``: the service detects the language itself, Russian
+included, and warns that a wrong hint loses text."""
+POLL_S = 2.0
+"""The wait between two polls when the service names none; it asks for no more than one every
+two seconds."""
+POLL_LIMIT_S = 60.0
+"""How long one photo is waited for before it is given up."""
+_FILE_STATUSES = frozenset({400, 413, 415, 422})
+"""What a submit is answered with when this photo is the problem: invalid, too small or large."""
+_ERROR_CODE = re.compile(r"[A-Za-z]{1,64}")
+
 _PDF_MAGIC = b"%PDF-"
 _DOCX_MAGIC = b"PK\x03\x04"
 """A DOCX is an OOXML zip, so its magic is the zip local-file header."""
@@ -79,8 +103,12 @@ class ExtractError(Exception):
     """
 
 
-def registry() -> dict[MediaKind, Extractor]:
-    """The extractors this installation can run, re-derived on every call.
+def registry(cfg: Config, problems: list[str] | None = None) -> dict[MediaKind, Extractor]:
+    """The extractors this installation can run as configured, re-derived on every call.
+
+    ``photo`` is Azure's for ``[media] ocr_provider = "azure"``; when that cannot be used (not
+    confirmed, no key) the reason is added to ``problems`` and macOS Vision stands in where it
+    can run.
 
     Not a module constant: availability depends on what imports here and on the platform, and
     the tests have to be able to build the map again with a different answer to both.
@@ -90,11 +118,19 @@ def registry() -> dict[MediaKind, Extractor]:
         built["document"] = extract_document
     else:
         log.debug("no document extractor: the 'media' extra brings pypdf and python-docx")
-    reason = _ocr_unavailable()
-    if reason is None:
-        built["photo"] = ocr_image
-    else:
-        log.debug("no OCR extractor: %s", reason)
+    if cfg.media.ocr_provider == "azure":
+        try:
+            built["photo"] = AzureReader(cfg).azure_read
+        except remote.ModelUnavailable as exc:
+            log.debug("no remote OCR: %s", exc)
+            if problems is not None:
+                problems.append(str(exc))
+    if "photo" not in built:
+        reason = _ocr_unavailable()
+        if reason is None:
+            built["photo"] = ocr_image
+        else:
+            log.debug("no OCR extractor: %s", reason)
     # "voice" and "video_note" stay unmapped on purpose: whisper.cpp is on the roadmap.
     return built
 
@@ -122,6 +158,85 @@ def _ocr_unavailable() -> str | None:
     if importlib.util.find_spec("Vision") is None:
         return "the 'media' extra brings pyobjc-framework-Vision"
     return None
+
+
+class AzureReader:
+    """Photo OCR through Azure AI Document Intelligence's ``prebuilt-read``.
+
+    Raises :class:`~grepogram.remote.ModelUnavailable` for an endpoint that is not confirmed as
+    configured now or a key variable that is not set; nothing is sent until :meth:`azure_read`.
+    """
+
+    def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
+        if not remote.confirmed(cfg, "ocr"):
+            raise remote.ModelUnavailable(
+                "remote OCR is not confirmed for this provider and endpoint; "
+                "run `grepogram models remote --ocr`"
+            )
+        self._client = remote.client(
+            cfg.media.ocr_endpoint, cfg.media.ocr_api_key_env, "subscription-key", transport
+        )
+        weakref.finalize(self, self._client.close)
+
+    def azure_read(self, path: Path) -> str:
+        """Submit the image, poll until it is read, and return its text, capped.
+
+        Raises :class:`ExtractError` when this file cannot be read, and
+        :class:`~grepogram.remote.RemoteError` when the endpoint itself fails (the key, the
+        quota, no connection, an unexpected answer): every other file would fail the same way.
+        """
+        source = base64.b64encode(path.read_bytes()).decode("ascii")
+        try:
+            response = remote.request(
+                self._client,
+                "POST",
+                _ANALYZE_PATH,
+                budget=remote.BACKGROUND_BUDGET,
+                json={"base64Source": source},
+            )
+        except remote.RemoteError as exc:
+            if exc.status in _FILE_STATUSES:
+                raise ExtractError(f"cannot read {path.name}: {exc}") from None
+            raise
+        location = response.headers.get("Operation-Location", "")
+        if "://" not in location:
+            raise self._unexpected(response, "no Operation-Location to poll")
+        return self._poll(location, response, path.name)
+
+    def _poll(self, location: str, response: "httpx.Response", name: str) -> str:
+        deadline = time.monotonic() + POLL_LIMIT_S
+        while True:
+            asked = remote.retry_after(response.headers.get("Retry-After"))
+            wait = POLL_S if asked is None else max(asked, 1.0)
+            if wait > deadline - time.monotonic():
+                raise ExtractError(f"{name} was not read within {POLL_LIMIT_S:.0f} s")
+            time.sleep(wait)
+            response = remote.request(
+                self._client, "GET", location, budget=remote.BACKGROUND_BUDGET
+            )
+            answer = remote.decode(self._client, response)
+            body = answer if isinstance(answer, dict) else {}
+            status = body.get("status")
+            if status in ("notStarted", "running"):
+                continue
+            if status == "succeeded":
+                result = body.get("analyzeResult")
+                content = result.get("content") if isinstance(result, dict) else None
+                if not isinstance(content, str):
+                    raise self._unexpected(response, "a result without content")
+                return _capped(content)
+            if status in ("failed", "canceled", "skipped"):
+                error = body.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                # the code alone, never the message: it may quote what was read
+                named = (
+                    f" ({code})" if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
+                )
+                raise ExtractError(f"the service could not read {name}: {status}{named}")
+            raise self._unexpected(response, "an answer without a known status")
+
+    def _unexpected(self, response: "httpx.Response", reason: str) -> remote.RemoteError:
+        return remote.RemoteError(self._client.base_url.host, response.status_code, reason)
 
 
 def ocr_image(path: Path) -> str:

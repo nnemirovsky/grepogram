@@ -136,6 +136,13 @@ paths:
   nothing raises, nothing is lost, and `--retry-failed` queues it again once the extra is there.
   Every module must keep importing with no extra installed; the Vision call sits behind one
   module-level indirection so the suite never needs a Mac.
+- **Remote OCR** (`[media] ocr_provider = "azure"`, `extract.AzureReader`) splits its failures:
+  one photo's is `ExtractError`, the endpoint's is `remote.RemoteError`, which `media.run` answers
+  by storing what it read and stopping the whole pass, so no further photo is downloaded for
+  nothing and the one that met it stays pending. While the provider cannot be used and Vision
+  cannot stand in, `photo` is *held*: left `MEDIA_PENDING`, out of the queue and of `remaining`,
+  never parked. The poll takes `Operation-Location` only on the endpoint's own origin
+  (`remote.request`), since the key goes with it.
 - Unit reactions are refreshed by a **direct `UPDATE`**, never through the rebuild.
   `units._content_key` is `(kind, topic_id, msg_ids, date_start, date_end, text)` and reactions
   are deliberately not in it — adding them would invalidate, delete, re-insert and re-embed a

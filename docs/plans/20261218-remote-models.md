@@ -473,19 +473,28 @@ Validation, in `config.from_dict`:
 **Files:**
 - Modify: `grepogram/extract.py`
 - Modify: `grepogram/media.py`
-- Modify: `tests/test_extract.py`, `tests/test_media.py`
+- Modify: `grepogram/remote.py` (same-origin full URLs, `retry_after`, `decode`), `grepogram/db.py`
+  (`without` kinds on the pending-media queries)
+- Modify: `tests/test_extract.py`, `tests/test_media.py`, `README.md`,
+  `.claude/rules/units-and-indexing.md`
+- Create: `tests/fixtures/remote/azure_read_succeeded.json`
 
-- [ ] `registry(cfg)`: `photo` → the Azure extractor when `ocr_provider = "azure"` and
+- [x] `registry(cfg)`: `photo` → the Azure extractor when `ocr_provider = "azure"` and
   confirmed, else Vision when available, else unmapped; `media.py:181` passes its config
-- [ ] `azure_read(path)`: submit, poll with a capped wait, return the content capped at
+- [x] `azure_read(path)`: submit, poll with a capped wait, return the content capped at
   `EXTRACT_MAX_CHARS`; a per-file failure is `ExtractError`
-- [ ] the media pass stops with a warning on `RemoteAuthError` / `RemoteQuotaError` before
+- [x] the media pass stops with a warning on `RemoteAuthError` / `RemoteQuotaError` before
   downloading anything more
-- [ ] write tests: success after polling, poll timeout, per-file failure, cap, registry choice
+- [x] write tests: success after polling, poll timeout, per-file failure, cap, registry choice
   on darwin and elsewhere, unconfirmed falls back
-- [ ] write tests: an auth failure on the first photo stops the pass and downloads no second
+- [x] write tests: an auth failure on the first photo stops the pass and downloads no second
   photo
-- [ ] run tests - must pass before next task
+- [x] run tests - must pass before next task
+
+As built: without Vision, an Azure provider that cannot be used leaves photos pending with a
+warning instead of unmapped (parked media would need `--retry-failed`). Any endpoint failure
+(auth, quota, connection, 5xx, 404, unexpected answer) stops the pass; 400/413/415/422 on submit,
+a failed operation and a poll timeout are per file.
 
 ### Task 10: Search eval (rerankers and query embedders)
 

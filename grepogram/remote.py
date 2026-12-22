@@ -197,7 +197,9 @@ def request(
     content: bytes | None = None,
     headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    """One call to ``path`` under the client's endpoint (``""`` is the endpoint itself).
+    """One call to ``path`` under the client's endpoint (``""`` is the endpoint itself). A full
+    URL, as an answer may name one to call next, is taken only on the endpoint's own origin: the
+    client sends its key with every request.
 
     A 429, a 5xx and a failure to reach the host are retried within ``budget``, after the
     ``Retry-After`` the server names; when that wait does not fit what is left, the failure is
@@ -206,10 +208,13 @@ def request(
     """
     import httpx
 
-    url = str(client.base_url).rstrip("/")
-    if path:
-        url = f"{url}/{path.lstrip('/')}"
     host = client.base_url.host
+    if "://" in path:
+        url = _same_origin(client.base_url, path)
+    else:
+        url = str(client.base_url).rstrip("/")
+        if path:
+            url = f"{url}/{path.lstrip('/')}"
     deadline = time.monotonic() + budget.seconds
     remaining = budget.seconds
     attempt = 0
@@ -242,7 +247,7 @@ def request(
             else:
                 error = RemoteError(host, status)
                 retryable = status >= 500
-            wait = _retry_after(response.headers.get("Retry-After"))
+            wait = retry_after(response.headers.get("Retry-After"))
         if not retryable or attempt >= budget.tries:
             raise error
         if wait is None:
@@ -258,7 +263,11 @@ def request(
 
 def post_json(client: httpx.Client, path: str, payload: object, *, budget: Budget) -> Any:
     """:func:`request` as a ``POST`` of ``payload``, returning the decoded JSON answer."""
-    response = request(client, "POST", path, budget=budget, json=payload)
+    return decode(client, request(client, "POST", path, budget=budget, json=payload))
+
+
+def decode(client: httpx.Client, response: httpx.Response) -> Any:
+    """The JSON of ``response``; :class:`RemoteError` when it is not JSON."""
     try:
         return response.json()
     except ValueError:
@@ -268,7 +277,21 @@ def post_json(client: httpx.Client, path: str, payload: object, *, budget: Budge
         ) from None
 
 
-def _retry_after(value: str | None) -> float | None:
+def _same_origin(base: httpx.URL, url: str) -> str:
+    """``url`` when its scheme, host and port are ``base``'s, else :class:`RemoteError`."""
+    import httpx
+
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
+        raise RemoteError(base.host, reason="the answer names an unreadable URL") from None
+    origin = (parsed.scheme, parsed.host, parsed.port)
+    if origin != (base.scheme, base.host, base.port) or parsed.userinfo:
+        raise RemoteError(base.host, reason="the answer points at another origin")
+    return str(parsed)
+
+
+def retry_after(value: str | None) -> float | None:
     """Seconds a ``Retry-After`` header asks for, written as a number or a date."""
     if value is None:
         return None
