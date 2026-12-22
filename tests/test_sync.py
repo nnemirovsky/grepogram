@@ -9,6 +9,7 @@ import stat
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -5254,7 +5255,7 @@ async def test_a_cancelled_index_step_waits_for_its_worker_however_long_it_takes
             landed.append("unwound")
 
     def waited() -> list[logging.LogRecord]:
-        stalled = "still running after the run was cancelled"
+        stalled = "still running after its call was cancelled"
         return [r for r in list(caplog.records) if stalled in r.message]
 
     def release_once_it_has_logged_twice() -> None:
@@ -5273,6 +5274,27 @@ async def test_a_cancelled_index_step_waits_for_its_worker_however_long_it_takes
             await task
     assert landed == ["job", "unwound"]
     assert len(waited()) > 1
+
+
+@pytest.mark.parametrize("always", [False, True])
+async def test_a_job_cancelled_before_it_got_a_thread_does_not_run(
+    monkeypatch: pytest.MonkeyPatch, always: bool
+) -> None:
+    """``always`` is for the step that follows a cancelled fetch: it runs all the same."""
+    release = threading.Event()
+    ran: list[str] = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(sync, "_WORKERS", pool)
+        pool.submit(release.wait, 10)
+        call = asyncio.create_task(sync.joined_to_thread(lambda: ran.append("ran"), always=always))
+        await asyncio.sleep(0.01)
+        call.cancel()
+        await asyncio.sleep(0.01)
+        assert call.done() is not always
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    assert ran == (["ran"] if always else [])
 
 
 async def test_a_cancelled_job_that_can_be_aborted_is_asked_to_stop() -> None:

@@ -48,10 +48,10 @@ import datetime as dt
 import functools
 import logging
 import sqlite3
-import threading
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -109,6 +109,9 @@ log = logging.getLogger(__name__)
 
 BATCH_SIZE = 500
 JOIN_LOG_EVERY = 30.0
+_WORKERS = ThreadPoolExecutor(thread_name_prefix="grepogram")
+"""The threads :func:`joined_to_thread` runs on. A pool of its own, so a job that still waits for
+one can be cancelled (``asyncio`` hands no such handle out for its default executor)."""
 STRANDED_CHATS = 4
 """Chats outside the run's own that :func:`index_stranded` repairs per run."""
 RECUT_CHATS_PER_RUN = 4
@@ -1620,7 +1623,9 @@ def on_chat_synced(
         db.mark_indexed(conn, new_msg_ids)
 
 
-async def joined_to_thread[T](job: Callable[[], T], abort: Callable[[], None] | None = None) -> T:
+async def joined_to_thread[T](
+    job: Callable[[], T], abort: Callable[[], None] | None = None, *, always: bool = False
+) -> T:
     """Run ``job`` on a worker thread and never leave it writing on its own.
 
     ``await asyncio.to_thread(...)`` submits the job before it suspends, so a cancellation —
@@ -1643,45 +1648,44 @@ async def joined_to_thread[T](job: Callable[[], T], abort: Callable[[], None] | 
     transaction never cleared make the next run rebuild and repair what it left
     (:func:`index_pending`, :func:`grepogram.index.repair_unit_index`).
 
+    A cancellation that arrives while ``job`` still waits for a free thread cancels it instead:
+    nothing has started, so nothing is joined, and work for a caller that is gone does not run.
+    ``always`` runs it all the same, for the step that must follow a cancelled fetch
+    (:func:`index_pending`).
+
     ``abort`` is for a cancellation and nothing else: a job that *raised* has already stopped,
     and the budget ``abort`` expires is the whole run's, shared by every account's queue — one
     chat's failed re-cut would otherwise end every other account's fetch at its next batch.
     """
-    finished = threading.Event()
-
-    def run() -> T:
-        try:
-            return job()
-        finally:
-            finished.set()
-
-    future = asyncio.get_running_loop().run_in_executor(None, run)
+    submitted = _WORKERS.submit(job)
+    future = asyncio.wrap_future(submitted)
     try:
         return await asyncio.shield(future)
     except BaseException:
-        if finished.is_set():
+        if future.done():
             raise
         if abort is not None:
             abort()
-        await _join(future, finished)
+        if always or not submitted.cancel():
+            await _join(future)
         raise
 
 
-async def _join[T](future: "asyncio.Future[T]", finished: threading.Event) -> None:
-    """Return once the job of a cancelled :func:`joined_to_thread` has ended, however many
-    times the caller is cancelled again meanwhile; the caller re-raises what cancelled it."""
+async def _join(future: "asyncio.Future[Any]") -> None:
+    """Return once ``future``, the work of a cancelled caller, has ended, however many times the
+    caller is cancelled again meanwhile; the caller re-raises what cancelled it."""
     with anyio.CancelScope(shield=True):
-        while not finished.is_set():
+        while not future.done():
             try:
                 done, _ = await asyncio.wait({future}, timeout=JOIN_LOG_EVERY)
             except asyncio.CancelledError:
                 continue  # a bare task.cancel(), which the scope does not shield from
             if not done:
                 log.warning(
-                    "a background index job is still running after the run was cancelled; "
-                    "the sync lock is held until it finishes"
+                    "work is still running after its call was cancelled; the call's locks are "
+                    "held until it finishes"
                 )
-    if future.done() and not future.cancelled():
+    if not future.cancelled():
         future.exception()  # the cancellation is what the caller hears, not the job's failure
 
 
@@ -1703,7 +1707,8 @@ async def index_pending(conn: sqlite3.Connection, cfg: Config, chat: ChatRow) ->
             continue
         pending = db.unindexed_message_ids(conn, row.id)
         if pending:
-            await joined_to_thread(functools.partial(on_chat_synced, conn, row, cfg, pending))
+            job = functools.partial(on_chat_synced, conn, row, cfg, pending)
+            await joined_to_thread(job, always=True)
 
 
 async def index_stranded(
@@ -2159,10 +2164,7 @@ async def _sync_chats(
         )
     failures: list[BaseException] = []
     try:
-        async with asyncio.TaskGroup() as group:
-            for lane in lanes.values():
-                if lane.queue:
-                    group.create_task(_run_lane(run, lane))
+        await _run_lanes(run)
     except BaseExceptionGroup as grouped:
         failures = _flattened(grouped)
     if failures:
@@ -2175,6 +2177,29 @@ async def _sync_chats(
         await index_pending(conn, cfg, chat)
     await index_stranded(conn, cfg)
     return run.tally.report()
+
+
+async def _run_lanes(run: _SyncPass) -> None:
+    """Every lane with a queue, side by side, in a task of their own.
+
+    A cancelled caller cancels that task once and waits for it in a shielded scope. Were the
+    group awaited in the caller's own task, an ``anyio`` scope would cancel that task again on
+    every turn of the loop while a lane still joins its thread, spinning until it ends.
+    """
+
+    async def group_lanes() -> None:
+        async with asyncio.TaskGroup() as group:
+            for lane in run.lanes.values():
+                if lane.queue:
+                    group.create_task(_run_lane(run, lane))
+
+    lanes = asyncio.ensure_future(group_lanes())
+    try:
+        await asyncio.shield(lanes)
+    except asyncio.CancelledError:
+        lanes.cancel()
+        await _join(lanes)
+        raise
 
 
 async def _open_lanes(

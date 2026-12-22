@@ -160,7 +160,10 @@ paths:
   `discover_offline`, the MCP `research_discover` offline branch) — hands to a worker thread that
   writes goes through `sync.joined_to_thread`, never bare `asyncio.to_thread` (the MCP server uses it for its read-only threads too, so none outlives the stdout redirect): an `anyio` cancel scope (how the MCP server cancels a tool call) abandons
   the future rather than the job, and the `SyncLock` must not be released while a detached thread
-  still writes. A cancelled caller awaits the job inside a shielded
+  still writes. A job still waiting for a thread of the helper's own pool is cancelled instead of
+  run, except with `always=True` (`index_pending`, the step that follows a cancelled fetch). The
+  lanes of a sync run in a task of their own (`sync._run_lanes`), or an `anyio` scope would spin
+  re-cancelling the caller while a lane joins its thread. A cancelled caller awaits the job inside a shielded
   `anyio.CancelScope` (a bare `await` raises out of a cancelled scope), so its locks stay held
   while the event loop goes on serving others, and a second cancellation does not end the wait.
   The wait is **not** bounded: a bound would give the lock up over a live
