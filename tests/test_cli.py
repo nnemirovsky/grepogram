@@ -25,6 +25,7 @@ from grepogram import (
     embed,
     index,
     media,
+    remote,
     research,
     research_db,
     search,
@@ -48,6 +49,7 @@ from grepogram.models import (
     RunReport,
     SearchMode,
     Source,
+    UnitRow,
 )
 from grepogram.paths import Paths
 from tests.conftest import file_mode
@@ -2819,3 +2821,245 @@ def test_a_run_prints_its_pin_read_warnings_even_when_the_pins_proposed_nothing(
     captured = capsys.readouterr()
     assert "warning: the pinned posts of chat 5 could not be read: no" in captured.err
     assert "proposed from pinned posts" not in captured.out
+
+
+REMOTE_MODELS = """
+[models]
+embed_provider = "openai"
+embed_endpoint = "https://embed.example.com/v1"
+embed_api_key_env = "EMBED_KEY"
+embed_dim = 8
+rerank_provider = "cohere"
+rerank_endpoint = "https://rerank.example.com/v2"
+rerank_api_key_env = "RERANK_KEY"
+
+[media]
+ocr_provider = "azure"
+ocr_endpoint = "https://ocr.example.com"
+ocr_api_key_env = "OCR_KEY"
+"""
+
+
+def _remote_home(tmp_home: Path, text: str = REMOTE_MODELS) -> Paths:
+    (tmp_home / "config.toml").write_text(text, encoding="utf-8")
+    paths = Paths.from_env()
+    paths.ensure_dirs()
+    return paths
+
+
+def _confirmed_kinds(paths: Paths) -> list[str]:
+    cfg = config.load(paths)
+    return [kind for kind in cli.MODEL_KINDS if remote.confirmed(cfg, kind)]
+
+
+def _seed_unit(paths: Paths, text: str) -> None:
+    conn = db.connect(paths)
+    try:
+        db.migrate(conn)
+        with db.transaction(conn):
+            db.upsert_chat(conn, ChatRow(id=-100123, type="channel", title="News"))
+            db.insert_units(
+                conn,
+                [
+                    UnitRow(
+                        chat_id=-100123,
+                        kind="window",
+                        msg_ids=[1],
+                        msg_id_start=1,
+                        msg_id_end=1,
+                        date_start=0,
+                        date_end=0,
+                        text=text,
+                    )
+                ],
+            )
+    finally:
+        conn.close()
+
+
+def test_models_remote_without_a_terminal_asks_for_a_token_and_changes_nothing(
+    tmp_home: Path,
+) -> None:
+    paths = _remote_home(tmp_home)
+    before = paths.config_file.read_text()
+
+    result = runner.invoke(cli.app, ["models", "remote"], input="y\n")
+
+    token, command = _confirmation(result)
+    assert command == f"grepogram models remote --embed --rerank --ocr --confirm {token}"
+    for shown in (
+        "https://embed.example.com/v1",
+        "https://rerank.example.com/v2",
+        "https://ocr.example.com",
+        "BAAI/bge-m3",
+        "BAAI/bge-reranker-v2-m3",
+        "prebuilt-read",
+        "provider: azure",
+        "private chats and other people's messages included",
+        "every search query",
+        "research run",
+        "a full re-embed would send 0 units, 0 characters now",
+        "extract --retry-failed",
+    ):
+        assert shown in result.stdout
+    assert paths.config_file.read_text() == before
+
+
+def test_models_remote_confirmed_with_the_token_writes_the_fingerprints(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home)
+    _, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--embed"]))
+
+    result = runner.invoke(cli.app, _argv(command))
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "confirmed: embed\n"
+    assert _confirmed_kinds(paths) == ["embed"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("embed.example.com/v1", "other.example.com/v1"),
+        ("embed.example.com/v1", "embed.example.com/v2"),
+        ("[models]\n", '[models]\nembed = "other-model"\n'),
+    ],
+)
+def test_models_remote_refuses_a_token_taken_before_the_settings_changed(
+    tmp_home: Path, old: str, new: str
+) -> None:
+    paths = _remote_home(tmp_home)
+    token, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--embed"]))
+    paths.config_file.write_text(REMOTE_MODELS.replace(old, new), encoding="utf-8")
+
+    stale = runner.invoke(cli.app, _argv(command))
+
+    fresh, _ = _confirmation(stale)
+    assert fresh != token and "does not match" in stale.stderr
+    assert _confirmed_kinds(paths) == []
+
+
+def test_models_remote_token_survives_a_change_in_unit_counts(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home)
+    token, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--embed"]))
+    _seed_unit(paths, "hello")
+
+    again, _ = _confirmation(runner.invoke(cli.app, ["models", "remote", "--embed"]))
+    result = runner.invoke(cli.app, _argv(command))
+
+    assert again == token
+    assert result.exit_code == 0, result.output
+    assert _confirmed_kinds(paths) == ["embed"]
+
+
+def test_models_remote_typed_code_at_a_terminal(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _remote_home(tmp_home)
+    _answer(monkeypatch, "y\n")
+    declined = runner.invoke(cli.app, ["models", "remote"])
+    assert declined.exit_code == 0 and "nothing confirmed" in declined.stdout
+    assert _confirmed_kinds(paths) == []
+
+    terminal = _answer(monkeypatch, YES)
+    accepted = runner.invoke(cli.app, ["models", "remote"])
+
+    assert accepted.exit_code == 0, accepted.output
+    assert terminal.asked == [_question("send this data to the remote models above?")]
+    assert _confirmed_kinds(paths) == ["embed", "rerank", "ocr"]
+
+
+def test_models_remote_refuses_settings_changed_while_the_terminal_was_asked(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _remote_home(tmp_home)
+
+    class Editing(Terminal):
+        def readline(self) -> str:
+            changed = REMOTE_MODELS.replace("embed.example.com", "other.example.com")
+            paths.config_file.write_text(changed, encoding="utf-8")
+            return self.answer
+
+    _answer(monkeypatch, YES)
+    monkeypatch.setattr(cli, "_open_terminal", lambda: Editing(YES))
+
+    result = runner.invoke(cli.app, ["models", "remote"])
+
+    assert result.exit_code == 1 and "changed while you were asked" in result.stderr
+    assert _confirmed_kinds(paths) == []
+
+
+def test_models_remote_json_never_prompts(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _remote_home(tmp_home)
+    terminal = _answer(monkeypatch, YES)
+
+    asked = runner.invoke(cli.app, ["models", "remote", "--ocr", "--json"])
+
+    assert asked.exit_code == cli.CONFIRM_EXIT, asked.output
+    document = json.loads(asked.stdout)
+    assert set(document) == {"summary", "confirm", "command", "notes"}
+    assert "extract --retry-failed" in document["notes"][0]
+    assert terminal.asked == []
+    done = runner.invoke(cli.app, [*_argv(document["command"]), "--json"])
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.stdout)["confirmed"] == ["ocr"]
+    assert _confirmed_kinds(paths) == ["ocr"]
+
+
+def test_models_remote_bare_picks_the_unconfirmed_remote_kinds(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home)
+    _, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--rerank"]))
+    assert runner.invoke(cli.app, _argv(command)).exit_code == 0
+
+    _, command = _confirmation(runner.invoke(cli.app, ["models", "remote"]))
+
+    assert "--embed --ocr --confirm" in command
+    assert runner.invoke(cli.app, _argv(command)).exit_code == 0
+    assert _confirmed_kinds(paths) == ["embed", "rerank", "ocr"]
+    nothing = runner.invoke(cli.app, ["models", "remote"])
+    assert nothing.exit_code == 1 and "nothing to confirm" in nothing.stderr
+
+
+def test_models_remote_refuses_a_local_provider_and_a_config_without_remote_models(
+    tmp_home: Path,
+) -> None:
+    _remote_home(tmp_home, "")
+    named = runner.invoke(cli.app, ["models", "remote", "--embed"])
+    bare = runner.invoke(cli.app, ["models", "remote"])
+
+    assert named.exit_code == 1 and "runs locally" in named.stderr
+    assert bare.exit_code == 1 and "nothing to confirm" in bare.stderr
+
+
+def test_models_local_withdraws_and_status_reflects_it(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home)
+    _, command = _confirmation(runner.invoke(cli.app, ["models", "remote"]))
+    assert runner.invoke(cli.app, _argv(command)).exit_code == 0
+
+    one = runner.invoke(cli.app, ["models", "local", "--embed"])
+    status = runner.invoke(cli.app, ["models", "status", "--json"])
+
+    assert one.exit_code == 0, one.output
+    assert "withdrawn: embed" in one.stdout
+    document = json.loads(status.stdout)
+    assert [document[kind]["confirmed"] for kind in cli.MODEL_KINDS] == [False, True, True]
+    assert document["embed"]["provider"] == "openai"
+    assert document["embed"]["endpoint"] == "https://embed.example.com/v1"
+    table = runner.invoke(cli.app, ["models", "status"]).stdout.splitlines()
+    assert table[1].split()[0] == "embed" and table[1].split()[-1] == "no"
+    rest = runner.invoke(cli.app, ["models", "local"])
+    assert "withdrawn: rerank, ocr" in rest.stdout
+    assert _confirmed_kinds(paths) == []
+    assert "no confirmation" in runner.invoke(cli.app, ["models", "local"]).stdout
+
+
+def test_models_status_never_prints_the_endpoint_of_a_local_model(tmp_home: Path) -> None:
+    _remote_home(
+        tmp_home,
+        '[models]\nembed_endpoint = "https://user:hunter2@host/v1"\n'
+        '[media]\nocr_endpoint = "https://host/?key=hunter2"\n',
+    )
+
+    for args in (["models", "status"], ["models", "status", "--json"]):
+        result = runner.invoke(cli.app, args)
+        assert result.exit_code == 0, result.output
+        assert "hunter2" not in result.output

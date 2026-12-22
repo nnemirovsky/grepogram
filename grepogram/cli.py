@@ -1,12 +1,12 @@
 """Command-line interface: ``grepogram <command>``.
 
 Commands print plain text to stdout and diagnostics to stderr; logging goes to stderr and the log
-file. ``config``, ``sources``, ``accounts`` and ``research`` are sub-apps; ``search --json``
-prints the :class:`~grepogram.models.SearchResult` and nothing else on stdout. ``search`` fuses
-lexical and dense retrieval by default (``--mode``) and reranks unless ``--no-rerank``; when the
-dense index or a model is unavailable it falls back to lexical and prints a warning on stderr.
-``sync`` embeds new units when the embedding model loads and only warns when it does not;
-``embed`` insists on the model.
+file. ``config``, ``sources``, ``accounts``, ``models`` and ``research`` are sub-apps;
+``search --json`` prints the :class:`~grepogram.models.SearchResult` and nothing else on stdout.
+``search`` fuses lexical and dense retrieval by default (``--mode``) and reranks unless
+``--no-rerank``; when the dense index or a model is unavailable it falls back to lexical and prints
+a warning on stderr. ``sync`` embeds new units when the embedding model loads and only warns when
+it does not; ``embed`` insists on the model.
 
 Every command that talks to Telegram does it as an account: ``auth``, ``dialogs``, ``sources
 add``, ``leave`` and ``research start`` take ``--account`` (``default`` when omitted, the account
@@ -21,7 +21,10 @@ command that confirms it, changes nothing and exits with :data:`CONFIRM_EXIT`; t
 with ``--confirm <token>`` then acts, and a token whose summary no longer matches is refused with
 a fresh one. The token is not proof of a human: for an agent, the human gate is the agent's own
 permission prompt (Claude Code "ask" rules on these commands), and the token only makes sure what
-is confirmed is exactly what was shown. There is no bare ``--yes``. A research grant records how it
+is confirmed is exactly what was shown. There is no bare ``--yes``. ``models remote``, which lets
+message text, queries or photos be sent to a remote model, confirms the same way and records a
+fingerprint of what was shown in the config (:func:`grepogram.remote.fingerprint`); ``models local``
+drops it and ``models status`` reads it. A research grant records how it
 was confirmed (``cli`` for the typed code, ``confirm`` for the token).
 ``research`` drives :mod:`grepogram.research` over ``research.db`` and refuses every command while
 ``[research] enabled`` is false. Its ``--json`` readers print the documents the MCP research tools
@@ -66,6 +69,7 @@ from grepogram import (
     filters,
     index,
     media,
+    remote,
     research,
     research_db,
     search,
@@ -100,6 +104,7 @@ from grepogram.models import (
     SyncReport,
 )
 from grepogram.paths import Paths
+from grepogram.remote import RemoteKind
 from grepogram.search import UnknownMessage
 
 HELP = "Local hybrid search over opt-in Telegram chats, exposed to Claude Code through MCP."
@@ -120,6 +125,11 @@ research_app = typer.Typer(
 )
 app.add_typer(accounts_app, name="accounts")
 app.add_typer(research_app, name="research")
+models_app = typer.Typer(
+    help="Show the models and confirm (or withdraw) sending data to remote ones.",
+    no_args_is_help=True,
+)
+app.add_typer(models_app, name="models")
 
 TERMINAL = "/dev/tty"
 """Where :func:`_terminal` asks a confirmation: the controlling terminal, never stdin, so
@@ -136,9 +146,10 @@ AccountOption = Annotated[str | None, typer.Option("--account", "-a", help=_ACCO
 
 CONFIRM_EXIT = 3
 """The exit code of a command that needs a confirmation and did nothing: ``research approve``,
-``accounts rm`` and ``leave`` run without ``--confirm`` and without a terminal to ask on (or with
-``--json``), or with a ``--confirm`` token that does not match the summary as it is now. Its
-output is the summary, the token that confirms exactly it and the command that does."""
+``accounts rm``, ``leave`` and ``models remote`` run without ``--confirm`` and without a
+terminal to ask on (or with ``--json``), or with a ``--confirm`` token that does not match the
+summary as it is now. Its output is the summary, the token that confirms exactly it and the
+command that does."""
 
 _CONFIRM_HELP = (
     "Confirm without a terminal: the token the same command printed with the summary when run "
@@ -1702,6 +1713,282 @@ def _ids(values: Iterable[int]) -> str:
     return ", ".join(str(value) for value in values) or "-"
 
 
+MODELS_REMOTE_SCOPE = "models remote"
+"""What :func:`grepogram.consent.token` names a ``models remote`` token by."""
+MODEL_KINDS: tuple[RemoteKind, ...] = ("embed", "rerank", "ocr")
+_PROVIDER_KEYS: Mapping[RemoteKind, str] = {
+    "embed": "[models] embed_provider",
+    "rerank": "[models] rerank_provider",
+    "ocr": "[media] ocr_provider",
+}
+_OCR_PARKED_NOTE = (
+    "photos already parked as unsupported are read only after `grepogram extract --retry-failed`"
+)
+
+EmbedKindOption = Annotated[bool, typer.Option("--embed", help="The embedding model.")]
+RerankKindOption = Annotated[bool, typer.Option("--rerank", help="The reranking model.")]
+OcrKindOption = Annotated[bool, typer.Option("--ocr", help="The reading of text off photos.")]
+
+
+def _named_kinds(embed: bool, rerank: bool, ocr: bool) -> list[RemoteKind]:
+    return [kind for kind, named in zip(MODEL_KINDS, (embed, rerank, ocr), strict=True) if named]
+
+
+def _kinds_to_confirm(cfg: Config, named: Sequence[RemoteKind]) -> list[RemoteKind]:
+    """The kinds ``models remote`` asks about: the named ones, which must all be remote, else
+    every remote one still waiting for a confirmation."""
+    for kind in named:
+        if remote.settings(cfg, kind).provider == "local":
+            fail(
+                f'the {kind} model runs locally ({_PROVIDER_KEYS[kind]} = "local"), '
+                "so there is nothing to confirm"
+            )
+    if named:
+        return list(named)
+    waiting = [
+        kind
+        for kind in MODEL_KINDS
+        if remote.settings(cfg, kind).provider != "local" and not remote.confirmed(cfg, kind)
+    ]
+    if not waiting:
+        fail(
+            "nothing to confirm: no remote model is waiting for a confirmation",
+            hint="`grepogram models status` shows each model and its provider",
+        )
+    return waiting
+
+
+def _embed_sends() -> list[str]:
+    """What a confirmed remote embedder is sent."""
+    return [
+        "the text of every indexed message, private chats and other people's messages "
+        "included (at each sync and on `grepogram embed`)",
+        "every search query",
+    ]
+
+
+def _sent_to(kind: RemoteKind) -> list[str]:
+    if kind == "embed":
+        return _embed_sends()
+    if kind == "rerank":
+        return [
+            "every search query",
+            "the text of the messages each search ranks, which can be any indexed message, "
+            "private chats and other people's messages included",
+        ]
+    return [
+        "the photos in every indexed chat, private chats and other people's photos included, "
+        "as media extraction reads them"
+    ]
+
+
+def _shown(value: str) -> str:
+    """``value`` as a summary shows it: a control character in a config value must not be able
+    to redraw or hide a line of what is being confirmed."""
+    return value if value.isprintable() else repr(value)
+
+
+def _remote_summary(cfg: Config, kinds: Sequence[RemoteKind]) -> str:
+    """What confirming ``kinds`` allows, as the token binds it: nothing a sync changes."""
+    lines = ["confirming lets grepogram send data to remote models:"]
+    for kind in kinds:
+        current = remote.settings(cfg, kind)
+        lines += [
+            f"  {kind}:",
+            f"    provider: {current.provider}",
+            f"    endpoint: {_shown(current.endpoint)}",
+            f"    model: {_shown(current.model)}",
+            "    sends:",
+            *(f"      - {sent}" for sent in _sent_to(kind)),
+        ]
+    lines.append(
+        "chats that a research run adds are indexed like any other, so theirs are sent too"
+    )
+    return "\n".join(lines)
+
+
+def _remote_notes(conn: sqlite3.Connection, kinds: Sequence[RemoteKind]) -> list[str]:
+    """What is shown with the summary but is no part of the token."""
+    notes: list[str] = []
+    if "embed" in kinds:
+        units, characters = db.unit_totals(conn)
+        notes.append(f"a full re-embed would send {units} units, {characters} characters now")
+    if "ocr" in kinds:
+        notes.append(_OCR_PARKED_NOTE)
+    return notes
+
+
+def _with_consent(cfg: Config, kind: RemoteKind, value: str) -> Config:
+    if kind == "embed":
+        return dataclasses.replace(cfg, models=dataclasses.replace(cfg.models, embed_consent=value))
+    if kind == "rerank":
+        return dataclasses.replace(
+            cfg, models=dataclasses.replace(cfg.models, rerank_consent=value)
+        )
+    return dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr_consent=value))
+
+
+@models_app.command("status")
+def models_status(as_json: JsonOption = False) -> None:
+    """Show each model's provider, endpoint and model, and whether a remote one is confirmed.
+
+    A local model has no endpoint to show: the one a config may still hold is neither used nor
+    checked, so it is not printed.
+    """
+    cfg = _load_config(Paths.from_env())
+    document: dict[str, dict[str, object]] = {}
+    for kind in MODEL_KINDS:
+        current = remote.settings(cfg, kind)
+        local = current.provider == "local"
+        document[kind] = {
+            "provider": current.provider,
+            "endpoint": None if local else current.endpoint,
+            "model": None if local and kind == "ocr" else current.model,
+            "confirmed": remote.confirmed(cfg, kind),
+        }
+    if as_json:
+        _echo_json(document)
+        return
+    rows = []
+    for name, entry in document.items():
+        state = "-" if entry["provider"] == "local" else "yes" if entry["confirmed"] else "no"
+        endpoint, model = entry["endpoint"], entry["model"]
+        rows.append(
+            (
+                name,
+                str(entry["provider"]),
+                "-" if endpoint is None else _shown(str(endpoint)),
+                "-" if model is None else _shown(str(model)),
+                state,
+            )
+        )
+    _print_table(("kind", "provider", "endpoint", "model", "confirmed"), rows)
+
+
+@models_app.command("remote")
+def models_remote(
+    embed_kind: EmbedKindOption = False,
+    rerank_kind: RerankKindOption = False,
+    ocr_kind: OcrKindOption = False,
+    confirm: ConfirmOption = None,
+    as_json: ConfirmJsonOption = False,
+) -> None:
+    """Confirm that data may be sent to the remote models the config names.
+
+    With no --embed, --rerank or --ocr it covers every remote model not yet confirmed. At a
+    terminal it asks there first (type back the code it shows). Without one, or with --json, it
+    prints what would be sent where and a confirmation token, changes nothing and exits 3; the
+    same command with --confirm TOKEN confirms while that summary still holds. The confirmation
+    is bound to the provider, the endpoint URL and the model: change one and the model stays off
+    until it is confirmed again.
+    """
+    named = _named_kinds(embed_kind, rerank_kind, ocr_kind)
+    paths, cfg, conn = _load()
+    try:
+        kinds = _kinds_to_confirm(cfg, named)
+        notes = _remote_notes(conn, kinds)
+    finally:
+        conn.close()
+    summary = _remote_summary(cfg, kinds)
+
+    def ask_by_token(
+        summary: str, kinds: Sequence[RemoteKind], error: str | None = None
+    ) -> NoReturn:
+        token = consent.token(MODELS_REMOTE_SCOPE, kinds, summary)
+        flags = [f"--{kind}" for kind in kinds]
+        command = " ".join(["grepogram", "models", "remote", *flags, "--confirm", token])
+        _needs_confirmation(summary, token, command, as_json=as_json, error=error, notes=notes)
+
+    if confirm is None:
+        if as_json:
+            ask_by_token(summary, kinds)
+        try:
+            with _terminal("grepogram models remote") as tty:
+                typer.echo(summary)
+                for note in notes:
+                    typer.echo(note)
+                confirmed = _ask(tty, "send this data to the remote models above?")
+        except NoTerminal:
+            ask_by_token(summary, kinds)
+        if not confirmed:
+            typer.echo("nothing confirmed")
+            return
+
+    def record(current: Config) -> Config:
+        # rebuilt under the config lock, so what is recorded is exactly what was confirmed
+        now = _kinds_to_confirm(current, named)
+        rebuilt = _remote_summary(current, now)
+        if confirm is not None:
+            token = consent.token(MODELS_REMOTE_SCOPE, now, rebuilt)
+            refused = consent.problem(confirm, token)
+            if refused:
+                ask_by_token(rebuilt, now, refused)
+        elif rebuilt != summary:
+            fail("the model settings changed while you were asked; nothing was changed")
+        for kind in now:
+            settings = remote.settings(current, kind)
+            current = _with_consent(
+                current,
+                kind,
+                remote.fingerprint(kind, settings.provider, settings.endpoint, settings.model),
+            )
+        return current
+
+    try:
+        config.update(paths, record)
+    except ConfigError as exc:
+        fail(str(exc), hint=exc.hint)
+    if as_json:
+        document: dict[str, object] = {"confirmed": kinds}
+        if "ocr" in kinds:
+            document["notes"] = [_OCR_PARKED_NOTE]
+        _echo_json(document)
+        return
+    typer.echo(f"confirmed: {', '.join(kinds)}")
+    if "ocr" in kinds:
+        typer.echo(_OCR_PARKED_NOTE)
+
+
+@models_app.command("local")
+def models_local(
+    embed_kind: EmbedKindOption = False,
+    rerank_kind: RerankKindOption = False,
+    ocr_kind: OcrKindOption = False,
+) -> None:
+    """Withdraw the confirmation of remote models: nothing is sent to them until confirmed again.
+
+    With no --embed, --rerank or --ocr it withdraws every confirmation. The provider settings
+    stay as they are, so a model left remote is simply off.
+    """
+    kinds = _named_kinds(embed_kind, rerank_kind, ocr_kind) or list(MODEL_KINDS)
+    paths = Paths.from_env()
+    cleared: list[RemoteKind] = []
+
+    def clear(current: Config) -> Config:
+        for kind in kinds:
+            if remote.settings(current, kind).consent:
+                current = _with_consent(current, kind, "")
+                cleared.append(kind)
+        return current
+
+    try:
+        if paths.config_file.exists():
+            config.update(paths, clear)
+    except ConfigError as exc:
+        fail(str(exc), hint=exc.hint)
+    if not cleared:
+        typer.echo("no confirmation to withdraw")
+        return
+    typer.echo(f"withdrawn: {', '.join(cleared)}")
+    cfg = _load_config(paths)
+    for kind in cleared:
+        if remote.settings(cfg, kind).provider != "local":
+            typer.echo(
+                f"{kind} stays off until `grepogram models remote --{kind}`, or set "
+                f'{_PROVIDER_KEYS[kind]} = "local"'
+            )
+
+
 @research_app.command("start")
 def research_start(
     question: Annotated[str, typer.Argument(help="What the research is about, in your words.")],
@@ -2316,7 +2603,13 @@ def _terminal(command: str) -> Iterator[TextIO]:
 
 
 def _needs_confirmation(
-    summary: str, token: str, command: str, *, as_json: bool, error: str | None = None
+    summary: str,
+    token: str,
+    command: str,
+    *,
+    as_json: bool,
+    error: str | None = None,
+    notes: Sequence[str] = (),
 ) -> NoReturn:
     """The ask step: print ``summary``, the ``token`` bound to it and the ``command`` that
     confirms through it, then exit :data:`CONFIRM_EXIT` with nothing done.
@@ -2325,16 +2618,23 @@ def _needs_confirmation(
     and token follow it. The text ends with ``command`` alone on its last line, so an agent can
     show the user the summary and then run it, behind its own permission prompt; ``--json``
     prints ``{"summary", "confirm", "command"}`` (and ``error``) instead.
+
+    ``notes`` are shown after the summary and are no part of the token, so what they count may
+    change between asking and confirming (``"notes"`` in the JSON).
     """
     if error:
         typer.echo(f"error: {error}", err=True)
     if as_json:
-        document: dict[str, str] = {"summary": summary, "confirm": token, "command": command}
+        document: dict[str, object] = {"summary": summary, "confirm": token, "command": command}
+        if notes:
+            document["notes"] = list(notes)
         if error:
             document["error"] = error
         _echo_json(document)
     else:
         typer.echo(summary)
+        for note in notes:
+            typer.echo(note)
         typer.echo("")
         typer.echo("nothing was changed: this needs the user's confirmation of exactly the above.")
         typer.echo(f"confirmation token: {token}")

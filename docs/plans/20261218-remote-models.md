@@ -299,24 +299,27 @@ Validation, in `config.from_dict`:
 ### Task 3: `grepogram models` and its consent gate
 
 **Files:**
-- Modify: `grepogram/cli.py`
+- Modify: `grepogram/cli.py`, `grepogram/db.py` (`unit_totals`)
 - Modify: `plugin/scripts/consent-gate.sh`
-- Modify: `tests/test_cli.py`, `tests/test_plugin.py`
+- Modify: `tests/test_cli.py`, `tests/test_plugin.py`, `PRIVACY.md` and `README.md` (the hook's command list)
 
-- [ ] `models status [--json]`
-- [ ] `models remote [--embed] [--rerank] [--ocr] [--json] [--confirm]` as specified, on the
+- [x] `models status [--json]`
+- [x] `models remote [--embed] [--rerank] [--ocr] [--json] [--confirm]` as specified, on the
   `accounts_rm` pattern; refuse a kind whose provider is `local`
-- [ ] `models local [--embed] [--rerank] [--ocr]` through `config.update`
-- [ ] the hook asks on every `grepogram models remote` call, the summary-printing one too, in
+- [x] `models local [--embed] [--rerank] [--ocr]` through `config.update`
+- [x] the hook asks on every `grepogram models remote` call, the summary-printing one too, in
   the same commit as the command; update its `permissionDecisionReason`
-- [ ] write tests: no terminal → summary + token + exit 3; `--confirm` with the token writes
+- [x] write tests: no terminal → summary + token + exit 3; `--confirm` with the token writes
   the fingerprint; a token taken before the endpoint changed is refused with a fresh one; a
   token survives a change in unit counts; typed-code path on the test terminal; `--json`
   never prompts; bare `models remote` picks the unconfirmed remote kinds; nothing to confirm
   → error
-- [ ] write tests: `models local` clears; `status` reflects both; a local provider refused;
+- [x] write tests: `models local` clears; `status` reflects both; a local provider refused;
   hook decision for `models remote` with and without `--confirm`; drift check passes
-- [ ] run tests - must pass before next task
+- [x] ➕ `models local` with no kind flag withdraws every confirmation, and also clears one of a
+  kind whose provider is back to `local`
+- [x] ➕ Task 5 changes what `cli._embed_sends` returns for `query_provider` and `sync_embedder`
+- [x] run tests - must pass before next task
 
 ### Task 4: OpenAI-compatible remote embedder
 

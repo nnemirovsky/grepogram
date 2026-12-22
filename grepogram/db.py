@@ -2489,6 +2489,12 @@ def post_units(conn: sqlite3.Connection, chat_id: int, post_ids: Iterable[int]) 
     )
 
 
+def unit_totals(conn: sqlite3.Connection) -> tuple[int, int]:
+    """How many units are stored and how many characters their texts hold."""
+    row = conn.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0) FROM units").fetchone()
+    return int(row[0]), int(row[1])
+
+
 def get_dirty_units(conn: sqlite3.Connection, limit: int, after_id: int = 0) -> list[UnitRow]:
     """Up to ``limit`` units flagged for embedding with ``id > after_id``, in id order.
 
