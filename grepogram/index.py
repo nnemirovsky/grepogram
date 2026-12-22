@@ -74,8 +74,21 @@ class QueryParityError(EmbeddingSpaceMismatch):
     """A local query embedder could not be shown to write into the stored vector space."""
 
 
-QUERY_PARITY_MIN = 0.98
-"""The mean cosine a query embedder's vectors must reach against the stored ones."""
+QUERY_PARITY_MIN = 0.95
+"""The mean cosine a query embedder's vectors must reach against the stored ones.
+
+Measured for ``BAAI/bge-m3`` on 45 synthetic Russian and English texts of 27 to 480 characters,
+against its own full-precision vectors (``mps`` fp16 and CPU fp32 agree), as mean cosine with the
+lowest single text in parentheses:
+
+- the same model: ONNX fp32 1.000; int8, per channel 0.986 (0.982), one scale per tensor 0.980
+  (0.972), a third party's int8 0.980 (0.973);
+- to be refused: mean pooling instead of CLS 0.763 (the highest single text 0.826), the encoder
+  of ``bge-reranker-v2-m3``, a model of the same width, 0.19 (0.33).
+
+A sample is about eight units, so the value of an int8 copy moves with the units picked; 0.95 is
+well below all of them and far above what is wrong. A vector's length does not count, since the
+cosine ignores it, and another width is refused before this."""
 PARITY_SAMPLE = 8
 
 

@@ -939,9 +939,9 @@ admission_timeout_days = 30            # an unanswered admission request is give
 
 #### A local query embedder
 
-With `query_provider = "local"` queries are embedded on this machine while `grepogram embed` uses the bulk embedder. Both use the one model id in `models.embed`. Before trusting the local copy grepogram embeds about eight stored units with it and compares them with their stored vectors; below a mean cosine of 0.98 dense search turns off with the measured value in the warning, and with `sync_embedder = "query"` a sync leaves its units for `grepogram embed`.
+With `query_provider = "local"` queries are embedded on this machine while `grepogram embed` uses the bulk embedder. Both use the one model id in `models.embed`. Before trusting the local copy grepogram embeds about eight stored units with it and compares them with their stored vectors; below a mean cosine of 0.95 dense search turns off with the measured value in the warning, and with `sync_embedder = "query"` a sync leaves its units for `grepogram embed`.
 
-`BAAI/bge-m3` ships no int8 ONNX file (only the full-precision `onnx/model.onnx`), so make one once. This downloads the ONNX files (2.3 GB) into a directory of your own, not the Hugging Face cache, and quantizes them with ONNX Runtime's dynamic quantization; `original/` can be deleted afterwards:
+`BAAI/bge-m3` ships no int8 ONNX file (only the full-precision `onnx/model.onnx`), so make one once. This downloads the ONNX files (2.3 GB) into a directory of your own, not the Hugging Face cache, and quantizes them with ONNX Runtime's dynamic quantization, one scale per channel (on synthetic texts it stayed closer to the full model than one scale per tensor, mean cosine 0.986 against 0.980); `original/` can be deleted afterwards:
 
 ```bash
 uv run --extra onnx python - <<'PY'
@@ -954,7 +954,9 @@ from transformers import AutoTokenizer
 out = Path("~/.cache/grepogram/bge-m3-onnx").expanduser()
 snapshot_download("BAAI/bge-m3", allow_patterns=["onnx/*"], local_dir=out / "original")
 source = out / "original" / "onnx"
-quantize_dynamic(source / "model.onnx", out / "model_qint8.onnx", weight_type=QuantType.QInt8)
+quantize_dynamic(
+    source / "model.onnx", out / "model_qint8.onnx", weight_type=QuantType.QInt8, per_channel=True
+)
 AutoTokenizer.from_pretrained(source).save_pretrained(out)
 PY
 ```

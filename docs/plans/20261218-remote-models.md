@@ -385,7 +385,7 @@ Validation, in `config.from_dict`:
   `AppState.embedder` (sync, auto-sync, research run, import) the sync embedder
 - [x] `index.check_query_parity(conn, embedder)`: about 8 stored units, spread from oldest to
   newest and short enough that no side truncates them, re-embedded through the document path;
-  mean cosine below `QUERY_PARITY_MIN` (0.98, tuned by the eval) raises a subclass of
+  mean cosine below `QUERY_PARITY_MIN` (0.95, set by Task 12's measurement) raises a subclass of
   `EmbeddingSpaceMismatch` naming the measured value. The value is kept in `meta` under
   `query_parity:<hash>` of the query settings, the bulk settings and `meta.embed_model`, and
   dropped by `--reembed`. A no-op for the bulk embedder
@@ -551,8 +551,7 @@ Checked by driving the CLI and the MCP server against loopback stubs in a throwa
   `models local` or a changed endpoint stops the next command or tool call, not that pass, which
   goes on sending until it ends (closed by Task 12)
 - a third-party int8 ONNX `bge-m3` measured a parity of 0.9796 on short synthetic texts, just
-  under `QUERY_PARITY_MIN` = 0.98; measure the README recipe's file on the real index before
-  relying on the ONNX backend
+  under `QUERY_PARITY_MIN` = 0.98 (closed by Task 12)
 
 ### ➕ Task 12: Stop a running pass on withdrawal and set the parity threshold
 
@@ -573,7 +572,25 @@ Checked by driving the CLI and the MCP server against loopback stubs in a throwa
   hook guards their requests
 - [x] tests: withdrawal between two requests of one slice, between slices and between photos; an
   unrelated config change does not stop the pass
-- [ ] `QUERY_PARITY_MIN` measured on the README recipe's int8 file
+- [x] `QUERY_PARITY_MIN` measured on the README recipe's int8 file and set to 0.95; the recipe
+  now quantizes per channel
+
+Measured on an Apple M1 Pro over 45 synthetic RU/EN texts (27-480 characters) against
+`BAAI/bge-m3` through the project's `BgeM3Embedder` (`mps` fp16; CPU fp32 gives the same numbers).
+Mean cosine / lowest text / `index.query_parity` over an index of those texts:
+
+| copy | mean | lowest | parity check | query p50 / p95 |
+|---|---|---|---|---|
+| ONNX fp32 | 1.0000 | 1.0000 | 1.0000 | 22 / 26 ms |
+| int8, per tensor (old recipe) | 0.9804 | 0.9723 | 0.9817 | 9 / 11 ms |
+| int8, per channel (recipe now) | 0.9862 | 0.9817 | 0.9867 | 9 / 11 ms |
+| third-party int8 (`gpahal/bge-m3-onnx-int8`) | 0.9796 | 0.9732 | 0.9808 | 10 / 11 ms |
+| torch CPU fp32 | 1.0000 | 1.0000 | | 96 / 111 ms |
+
+To be refused: mean pooling 0.763 (highest text 0.826), the `bge-reranker-v2-m3` encoder 0.19
+(CLS, highest 0.33) and 0.21 (mean pooling). Truncation at 64 tokens averaged 0.988 (lowest
+0.896): it touches only long texts, both sides read one `max_seq_length`, and the check does not
+claim to catch it. Unmeasured: an x86 CPU, a fine-tune of `bge-m3`, the real index.
 
 ### Task 13: [Final] Update documentation
 
