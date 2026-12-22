@@ -6,6 +6,14 @@ interval=${SYNC_INTERVAL_S:-900}
 budget=${SYNC_BUDGET_S:-600}
 child=
 
+# `sleep` fails at once on anything else, and the loop would sync back to back
+case $interval in
+'' | 0* | *[!0-9]*)
+    echo "SYNC_INTERVAL_S must be a positive whole number of seconds, got '$interval'" >&2
+    exit 2
+    ;;
+esac
+
 stop() {
     [ -n "$child" ] && kill "$child" 2>/dev/null
     wait

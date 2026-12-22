@@ -38,6 +38,8 @@ services:
       <<: *model-keys
       GREPOGRAM_MCP_TOKEN: ${GREPOGRAM_MCP_TOKEN:?set GREPOGRAM_MCP_TOKEN in deploy/.env}
     restart: unless-stopped
+    # a removal or an index step in progress is waited for, and can take longer than Docker's 10 s
+    stop_grace_period: 90s
     healthcheck:
       # a request without the bearer must get 401, so the check needs no secret
       test:
@@ -63,6 +65,10 @@ services:
       SYNC_INTERVAL_S: ${SYNC_INTERVAL_S:-900}
       SYNC_BUDGET_S: ${SYNC_BUDGET_S:-600}
     restart: unless-stopped
+    # one of the two opens (and after an upgrade migrates) the index first
+    depends_on:
+      mcp:
+        condition: service_healthy
 
   cloudflared:
     # started only with `--profile tunnel`, once the Access app exists

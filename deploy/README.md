@@ -36,8 +36,10 @@ Add a secret without it showing up in the shell history:
 
 ```bash
 read -rs -p 'value: ' value; echo
-printf 'GREPOGRAM_EMBED_API_KEY=%s\n' "$value" >> .env; unset value
+printf "GREPOGRAM_EMBED_API_KEY='%s'\n" "$value" >> .env; unset value
 ```
+
+The single quotes matter: Compose expands `$name` in an unquoted value, and a key holding a `$` would arrive damaged. A value that itself holds a `'` has to write it as `\'`.
 
 ## 2. Build and write the config
 
@@ -87,17 +89,17 @@ docker compose run --rm sync grepogram sync
 
 ## 5. Cloudflare, in this order
 
-The order matters: the Access application exists before anything routes the hostname, so it never resolves unprotected. In the Cloudflare Zero Trust dashboard:
+The order matters: the Access application exists before anything routes the hostname, so it never resolves unprotected. In the Cloudflare dashboard:
 
-1. Create an Access **service token**. The client ID and secret are shown once; they go to the client machine (step 6), not to the server.
-2. Create a self-hosted Access **application** for `mcp.example.com` with one policy: action **Service Auth**, including that service token. Do not add a bypass policy.
-3. Create a **tunnel** (cloudflared). Copy its token; do not run the install command the dashboard shows.
-4. Add the tunnel's **public hostname** `mcp.example.com` with the service `http://mcp:8765`. The dashboard creates the proxied DNS record and the catch-all 404 rule. If you use the API instead, set the ingress (ending with `http_status:404`) first, then add a proxied CNAME to `<tunnel id>.cfargotunnel.com`.
+1. **Zero Trust > Access controls > Service credentials > Service Tokens:** create a service token. The client ID and secret are shown once; they go to the client machine (step 6), not to the server. A token lasts one year unless you choose another duration. After that Access refuses every client until you refresh the token there (same ID and secret, new expiry).
+2. **Zero Trust > Access controls > Applications:** create a self-hosted application for `mcp.example.com` with one policy: action **Service Auth**, including that service token. Do not add a bypass policy.
+3. **Networking > Tunnels:** create a tunnel. Copy the token out of the install command it shows, but do not run the command. The screen then waits for a connector: leave it, the connector starts in step 5.
+4. Open the tunnel, and on its **Routes** tab choose **Add route > Published application**: hostname `mcp.example.com`, service URL `http://mcp:8765`. The dashboard creates the proxied DNS record and the catch-all 404 rule. If you use the API instead, set the ingress (ending with `http_status:404`) first, then add a proxied CNAME to `<tunnel id>.cfargotunnel.com`.
 5. Put the connector token into `.env` and start everything:
 
 ```bash
 read -rs -p 'tunnel token: ' value; echo
-printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\nCOMPOSE_PROFILES=tunnel\n' "$value" >> .env; unset value
+printf "CLOUDFLARE_TUNNEL_TOKEN='%s'\nCOMPOSE_PROFILES=tunnel\n" "$value" >> .env; unset value
 docker compose up -d
 ```
 
@@ -127,14 +129,20 @@ printf '{"CF-Access-Client-Id":"%s","CF-Access-Client-Secret":"%s","Authorizatio
 SH
 chmod 700 headers.sh
 claude mcp add-json --scope user grepogram-remote \
-  "{\"type\":\"http\",\"url\":\"https://mcp.example.com/mcp\",\"headersHelper\":\"$HOME/.config/grepogram-remote/headers.sh\"}"
+  "{\"type\":\"http\",\"url\":\"https://mcp.example.com/mcp\",\"headersHelper\":\"$HOME/.config/grepogram-remote/headers.sh\",\"timeout\":1800000}"
 ```
 
 `headersHelper` is a command Claude Code runs when it connects; it prints a JSON object of headers. A password manager's command line in place of `cat` works too. None of the values ends up in Claude Code's own config.
 
+`timeout` (milliseconds) matters: without it Claude Code gives a request 60 seconds to start answering and gives up on a call that reports no progress for five minutes. grepogram reports progress on long calls; the setting also caps one call at half an hour.
+
+### Cancelling
+
+Cancelling a call does not necessarily stop it over HTTP: an MCP cancel notification reaches a server instance that knows nothing of the call, and only a closed connection or a stopped server cancels it. To stop a research run from joining more chats, `research_stop` voids the approvals it has not used yet, or restart the server with `docker compose restart mcp` (it waits for a write in progress).
+
 ### Permissions
 
-Over HTTP `research_approve` has no dialog: the agent gets the confirmation token in the first result and can pass it straight back. Your client's permission prompt is the only human check, so never auto-allow `research_approve`, `research_run`, `sync` or the other tools that change something, and do not allow the whole server. Ask rules in `~/.claude/settings.json` keep the prompt:
+Over HTTP `research_approve` has no dialog: the agent gets the confirmation token in the first result and can pass it straight back. Your client's permission prompt is the only human check, so never auto-allow `research_approve`, `research_run`, `sync` or the other tools that change something, and do not allow the whole server. A `grepogram` command that a tool's hint or `command` field names is for the server: run it there with `docker compose run --rm sync grepogram ...`, never on your own machine. Ask rules in `~/.claude/settings.json` keep the prompt:
 
 ```json
 {
@@ -155,7 +163,24 @@ Over HTTP `research_approve` has no dialog: the agent gets the confirmation toke
 
 - **Logs:** `docker compose logs -f mcp sync`.
 - **CLI:** `docker compose run --rm sync grepogram <command>`.
-- **One sync at a time.** While the `sync` service is syncing, the `sync` tool, `research_run` and `sources_remove` answer that another sync is running, and `search` answers without refreshing the index. Try again, or lower `SYNC_BUDGET_S`.
-- **A failing sync** (no session yet, no sources, a lock held) is logged and retried after the interval; the container stays up.
-- **Upgrade:** `git pull`, then `docker compose build && docker compose up -d`.
+- **One sync at a time.** While the `sync` service is syncing, the `sync` tool and `sources_remove` answer that another sync is running, and `search` answers without refreshing the index. `research_run` is not refused: it still makes the approved joins and admission requests on Telegram, reports `stopped_by: sync_busy`, and fetches on the next run. Try again, or lower `SYNC_BUDGET_S`.
+- **A failing sync** (no session yet, no sources, a lock held) is logged and retried after the interval; the container stays up. A `SYNC_INTERVAL_S` that is not a positive whole number of seconds stops it with a message instead.
+- **Backup:** stop both writers, then archive the volume into a file only you can read. It holds the sessions, so keep it like a password. Copying `index.db` alone from a running system misses what is still in `index.db-wal`.
+- **Upgrade:** back up first, then `git pull` and `docker compose build && docker compose up -d`. A new version may migrate the index, and that is one-way: an older version refuses to open it, so going back means restoring the archive.
 - **Stop:** `docker compose down` keeps the volume. `docker compose down -v` deletes it, sessions and index included; end the sessions first with `grepogram accounts rm` or in Telegram under Settings, Devices.
+
+### Backup and restore
+
+```bash
+docker compose stop mcp sync
+(umask 077; docker compose run --rm --no-deps -T sync tar -C /data --exclude=./huggingface -cf - . > ~/grepogram-backup.tar)
+docker compose start mcp sync
+```
+
+To restore it (with the old version checked out and built, after an upgrade you are undoing):
+
+```bash
+docker compose stop mcp sync
+docker compose run --rm --no-deps -T sync sh -c 'find /data -mindepth 1 -delete && tar -C /data -xf -' < ~/grepogram-backup.tar
+docker compose up -d
+```
