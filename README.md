@@ -799,6 +799,9 @@ local_backend = "torch"                # torch | onnx (CPU; needs the `onnx` ext
 onnx_file = ""                         # ONNX file in the `embed` repo, or an absolute path
 sync_embedder = "bulk"                 # bulk | query (needs query_provider = "local")
 rerank_provider = "local"              # local | cohere | tei | jev
+# rerank_endpoint: a base URL for cohere and tei ("/rerank" is appended); for jev the full URL,
+#   https://api.typesafe.ai/v1/systemone (with rerank = "jev-latest") or
+#   https://api.cloudflare.com/client/v4/accounts/<account id>/ai/run (rerank = "typesafe/jev")
 rerank_endpoint = ""
 rerank_api_key_env = ""
 rerank_auth = "bearer"
@@ -875,7 +878,7 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.device` | `auto`, `mps` or `cpu`; on `mps` the weights run in fp16 |
 | `models.max_seq_length` | how many tokens of a unit either model reads; the rest is truncated. Raising it embeds more of a long unit and costs encode time — see [Unit length and the token cap](#how-search-works). Nothing detects a change, so it takes effect on an existing index only after `grepogram embed --reembed` |
 | `models.embed_provider`, `models.rerank_provider` | where each model runs: `local`, or a remote API: `openai` (any OpenAI-compatible `/embeddings`) for the embedder, `cohere`, `tei` or `jev` for the reranker |
-| `models.embed_endpoint`, `models.rerank_endpoint` | base URL of the remote API, required when the provider is not `local`. It must be `https://` unless the host is private: loopback, a single-label name such as a compose service, `*.ts.net`, a Tailscale address (`100.64.0.0/10`) or an RFC 1918 one |
+| `models.embed_endpoint`, `models.rerank_endpoint` | base URL of the remote API, required when the provider is not `local`; for the `jev` reranker the full URL the call is posted to, `https://api.typesafe.ai/v1/systemone` (with `rerank = "jev-latest"`) or `https://api.cloudflare.com/client/v4/accounts/<account id>/ai/run` (with `rerank = "typesafe/jev"`), and the reranker is skipped for any other host. It must be `https://` unless the host is private: loopback, a single-label name such as a compose service, `*.ts.net`, a Tailscale address (`100.64.0.0/10`) or an RFC 1918 one |
 | `models.embed_api_key_env`, `models.rerank_api_key_env` | the name of the environment variable that holds the key, never the key itself; may be empty only for a private host |
 | `models.embed_auth`, `models.rerank_auth` | how the key is sent: `bearer` (`Authorization: Bearer`) or `api-key` (an `api-key` header) |
 | `models.embed_dim` | vector width of a remote embedder, required for one; the local model knows its own |

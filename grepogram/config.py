@@ -67,6 +67,9 @@ local_backend = "torch"                # torch | onnx (CPU; needs the `onnx` ext
 onnx_file = ""                         # ONNX file in the `embed` repo, or an absolute path
 sync_embedder = "bulk"                 # bulk | query (needs query_provider = "local")
 rerank_provider = "local"              # local | cohere | tei | jev
+# rerank_endpoint: a base URL for cohere and tei ("/rerank" is appended); for jev the full URL,
+#   https://api.typesafe.ai/v1/systemone (with rerank = "jev-latest") or
+#   https://api.cloudflare.com/client/v4/accounts/<account id>/ai/run (rerank = "typesafe/jev")
 rerank_endpoint = ""
 rerank_api_key_env = ""
 rerank_auth = "bearer"

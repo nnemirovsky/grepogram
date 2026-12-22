@@ -203,14 +203,20 @@ Validation, in `config.from_dict`:
   true}` → `[{index, score}]`, in requests of at most 32 texts (TEI's limit; each pair is scored
   on its own, so the scores share one scale), all within one query-time budget. A Cohere-style
   endpoint gets one request.
-- **Jev**: one call per search with one yes/no relevance question per candidate; the
-  yes-probability (`answers.<id>.noul`) is the score. Two endpoint styles, picked by the
-  endpoint host: TypeSafe (`https://api.typesafe.ai/v1/systemone`) and Cloudflare Workers AI
-  (`.../accounts/{account}/ai/run`, `"model": "typesafe/jev"`, `"input": {...}`). The request
-  body and question wording are **not confirmed yet** (only third-party pages were read);
-  Task 8 starts by checking `docs.typesafe.ai`. "Scores from separate batches do not share a
-  scale", so all `rerank_top` candidates go into one call, cut to a character budget that
-  keeps it inside the 32k-token window.
+- **Jev**: one call per search with one `noul` (yes/no) question per candidate; the
+  yes-probability (`answers.<id>.noul`, 0..1) is the score. `rerank_endpoint` is the full URL the
+  call is posted to and `rerank` is the model sent. The style follows the endpoint host:
+  `api.typesafe.ai` / `api.us.typesafe.ai` → `{"model", "state", "questions"}`;
+  `api.cloudflare.com` (`.../accounts/{account}/ai/run`) → `{"model", "input": {"state",
+  "questions"}}`; any other host is `ModelUnavailable`. `state` is `{"query", "passages": {"p0":
+  text, ...}}` and each question only points at `passages.pN`, so candidate text is never part of
+  the instructions; the wording follows LiteLLM's JevRank. Checked against `docs.typesafe.ai`
+  (api, models) and the Workers AI model page and JSON schemas: no limit on the number of
+  questions; TypeSafe allows 32k tokens for state + one question and 64k for state + all, Workers
+  AI states 32k, so the whole call is kept under 32k (1.5 characters per token, 2k margin), the
+  longest candidates cut first. Unverified against the live APIs: whether `/ai/run` wraps the
+  answer in `result`/`success` (both accepted), Workers AI's way of counting its 32k, the real
+  token cost of Russian text.
 - **Azure Document Intelligence Read**: `POST {endpoint}/documentintelligence/documentModels/
   prebuilt-read:analyze?api-version=2024-11-30` with the image bytes → `202` +
   `Operation-Location`; poll until `succeeded`; `analyzeResult.content`, capped by
@@ -449,16 +455,18 @@ Validation, in `config.from_dict`:
 - Modify: `grepogram/rerank.py`
 - Create: `tests/fixtures/remote/jev_typesafe.json`, `tests/fixtures/remote/jev_cloudflare.json`
 - Modify: `tests/test_rerank.py`
+- Modify: `grepogram/config.py`, `README.md` (`rerank_endpoint` example per host)
 
-- [ ] confirm both request/response schemas and the relevance-question wording against
+- [x] confirm both request/response schemas and the relevance-question wording against
   `docs.typesafe.ai` and the Workers AI model page; record the shapes as fixtures; update this
   plan if they differ from Technical Details
-- [ ] `JevReranker`: one call per `score`, one question per text, yes-probability as the score,
+- [x] `JevReranker`: one call per `score`, one question per text, yes-probability as the score,
   texts cut to the character budget; the style follows the endpoint host
-- [ ] write tests over both fixtures: order, probabilities in [0, 1], a missing answer →
+- [x] write tests over both fixtures: order, probabilities in [0, 1], a missing answer →
   `RemoteError`, the budget truncates and never splits into two calls, unknown host style →
-  `ConfigError`
-- [ ] run tests - must pass before next task
+  `ModelUnavailable`
+  (not `ConfigError`, which would lock every command out of the config)
+- [x] run tests - must pass before next task
 
 ### Task 9: Remote OCR through Azure Document Intelligence
 

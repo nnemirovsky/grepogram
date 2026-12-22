@@ -5,6 +5,7 @@ import threading
 import types
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,13 +17,18 @@ from grepogram.models import Config, ModelsCfg
 from grepogram.remote import RemoteError
 from grepogram.rerank import (
     BATCH_SIZE,
+    JEV_CHARS_PER_TOKEN,
+    JEV_MARGIN_TOKENS,
+    JEV_WINDOW_TOKENS,
     TEI_BATCH,
     BgeReranker,
     FakeReranker,
     HttpFlavor,
     HttpReranker,
+    JevReranker,
     Reranker,
     as_scores,
+    fit_to_budget,
     load_reranker,
 )
 
@@ -623,9 +629,203 @@ def test_load_reranker_without_the_key_variable(monkeypatch: pytest.MonkeyPatch)
         load_reranker(remote_config("tei"))
 
 
+# --- JevReranker -----------------------------------------------------------------------------
+
+FIXTURES = Path(__file__).parent / "fixtures" / "remote"
+STYLES = ["jev_typesafe", "jev_cloudflare"]
+JEV_URL = "https://api.typesafe.ai/v1/systemone"
+
+
+def recorded(style: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((FIXTURES / f"{style}.json").read_text())
+    return data
+
+
+def jev_config(
+    endpoint: str = JEV_URL, model: str = "jev-latest", *, confirmed: bool = True
+) -> Config:
+    models = ModelsCfg(
+        rerank=model,
+        rerank_provider="jev",
+        rerank_endpoint=endpoint,
+        rerank_api_key_env=KEY_ENV,
+    )
+    if confirmed:
+        consent = remote.fingerprint("rerank", "jev", endpoint, model)
+        models = replace(models, rerank_consent=consent)
+    return Config(models=models)
+
+
+class Jev:
+    """Answers each passage with ``int(passage) / 100``; ``answer`` replaces that."""
+
+    def __init__(self, answer: object = None, raw: bytes | None = None) -> None:
+        self.answer = answer
+        self.raw = raw
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.raw is not None:
+            return httpx.Response(200, content=self.raw)
+        if self.answer is not None:
+            return httpx.Response(200, json=self.answer)
+        passages = json.loads(request.content)["state"]["passages"]
+        return httpx.Response(
+            200, json={"answers": nouls(*(int(t) / 100 for t in passages.values()))}
+        )
+
+    def reranker(self, cfg: Config | None = None) -> JevReranker:
+        return JevReranker(cfg or jev_config(), transport=httpx.MockTransport(self))
+
+
+def nouls(*values: object) -> dict[str, object]:
+    return {f"p{index}": {"type": "noul", "noul": value} for index, value in enumerate(values)}
+
+
 @pytest.mark.usefixtures("key")
-def test_load_reranker_does_not_fall_back_from_jev() -> None:
-    cfg = remote_config("cohere")
-    cfg = replace(cfg, models=replace(cfg.models, rerank_provider="jev"))
-    with pytest.raises(ModelUnavailable, match='"jev" reranker is not available'):
-        load_reranker(cfg)
+@pytest.mark.parametrize("style", STYLES)
+def test_jev_wire_format_is_the_recorded_one(style: str) -> None:
+    data = recorded(style)
+    endpoint = Jev(answer=data["response"])
+    reranker = endpoint.reranker(jev_config(data["endpoint"], data["model"]))
+    sent = data["request"].get("input", data["request"])
+    scores = reranker.score(sent["state"]["query"], list(sent["state"]["passages"].values()))
+    assert isinstance(reranker, Reranker)
+    assert scores == [0.97, 0.02]
+    (request,) = endpoint.requests
+    assert str(request.url) == data["endpoint"]
+    assert request.headers["Authorization"] == f"Bearer {KEY}"
+    assert json.loads(request.content) == data["request"]
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("success", [{"success": True}, {}])
+def test_jev_accepts_cloudflares_envelope(success: dict[str, object]) -> None:
+    data = recorded("jev_cloudflare")
+    endpoint = Jev(answer={"result": data["response"], **success})
+    reranker = endpoint.reranker(jev_config(data["endpoint"], data["model"]))
+    assert reranker.score("q", ["a", "b"]) == [0.97, 0.02]
+
+
+@pytest.mark.usefixtures("key")
+def test_jev_scores_come_back_in_input_order() -> None:
+    answers = nouls(0.1, 0.9, 1, 0)
+    endpoint = Jev(answer={"answers": dict(reversed(answers.items()))})
+    assert endpoint.reranker().score("q", ["a", "b", "c", "d"]) == [0.1, 0.9, 1.0, 0.0]
+
+
+@pytest.mark.usefixtures("key")
+def test_jev_keeps_candidate_text_out_of_the_questions() -> None:
+    endpoint = Jev()
+    endpoint.reranker().score("q", ["42"])
+    payload = json.loads(endpoint.requests[0].content)
+    assert payload["state"] == {"query": "q", "passages": {"p0": "42"}}
+    assert "42" not in json.dumps(payload["questions"])
+
+
+@pytest.mark.usefixtures("key")
+def test_jev_empty_texts_make_no_request() -> None:
+    endpoint = Jev()
+    assert endpoint.reranker().score("q", []) == []
+    assert endpoint.requests == []
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"answers": nouls(0.5)},
+        {"answers": nouls(0.5, 0.5, 0.5)},
+        {"answers": nouls(0.5, 1.5)},
+        {"answers": nouls(0.5, -0.1)},
+        {"answers": nouls(0.5, True)},
+        {"answers": nouls(0.5, SECRET_TEXT)},
+        {"answers": {**nouls(0.5), "p1": SECRET_TEXT}},
+        {"answers": {**nouls(0.5), SECRET_TEXT: {"noul": 0.5}}},
+        {"detail": SECRET_TEXT},
+        [SECRET_TEXT],
+    ],
+)
+def test_jev_refuses_a_wrong_answer_without_quoting_it(answer: object) -> None:
+    with pytest.raises(RemoteError) as info:
+        Jev(answer=answer).reranker().score(SECRET_TEXT, [SECRET_TEXT, SECRET_TEXT])
+    assert SECRET_TEXT not in str(info.value)
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "1e400"])
+def test_jev_refuses_a_probability_that_is_not_finite(value: str) -> None:
+    raw = f'{{"answers": {{"p0": {{"type": "noul", "noul": {value}}}}}}}'.encode()
+    with pytest.raises(RemoteError, match="between 0 and 1"):
+        Jev(raw=raw).reranker().score("q", ["a"])
+
+
+@pytest.mark.usefixtures("key")
+def test_jev_refuses_a_failed_cloudflare_envelope() -> None:
+    data = recorded("jev_cloudflare")
+    endpoint = Jev(answer={"success": False, "result": data["response"]})
+    reranker = endpoint.reranker(jev_config(data["endpoint"], data["model"]))
+    with pytest.raises(RemoteError, match="no answers"):
+        reranker.score("q", ["a", "b"])
+
+
+@pytest.mark.usefixtures("key")
+def test_jev_cuts_long_texts_into_one_call() -> None:
+    texts = ["1" + "ж" * 5000] * 40 + ["7", "короткий 8"]
+    endpoint = Jev(answer={"answers": nouls(*[0.5] * len(texts))})
+    assert len(endpoint.reranker().score("вопрос", texts)) == len(texts)
+    (request,) = endpoint.requests
+    payload = json.loads(request.content)
+    sent = list(payload["state"]["passages"].values())
+    assert sent[-2:] == texts[-2:]
+    assert len({len(text) for text in sent[:40]}) == 1
+    assert 0 < len(sent[0]) < len(texts[0])
+    total = sum(map(len, sent)) + len("вопрос") + len(json.dumps(payload["questions"]))
+    assert total <= (JEV_WINDOW_TOKENS - JEV_MARGIN_TOKENS) * JEV_CHARS_PER_TOKEN
+
+
+@pytest.mark.usefixtures("key")
+def test_jev_refuses_a_query_that_leaves_no_room() -> None:
+    endpoint = Jev()
+    with pytest.raises(RemoteError, match="no room"):
+        endpoint.reranker().score("q" * 50_000, ["a"])
+    assert endpoint.requests == []
+
+
+@pytest.mark.parametrize(
+    ("texts", "budget", "expected"),
+    [
+        (["abc", "de"], 10, ["abc", "de"]),
+        (["abcdefgh", "ij", "klmnop"], 10, ["abcd", "ij", "klmn"]),
+        (["abcd", "efgh"], 2, ["a", "e"]),
+        (["a", "bcdefghij"], 6, ["a", "bcdef"]),
+    ],
+)
+def test_fit_to_budget_cuts_the_longest_first(
+    texts: list[str], budget: int, expected: list[str]
+) -> None:
+    assert fit_to_budget(texts, budget) == expected
+
+
+@pytest.mark.usefixtures("key")
+def test_load_reranker_builds_jev() -> None:
+    reranker = load_reranker(jev_config())
+    assert isinstance(reranker, JevReranker)
+    assert reranker.name == "jev-latest"
+
+
+@pytest.mark.usefixtures("key")
+def test_load_reranker_refuses_an_unconfirmed_jev() -> None:
+    with pytest.raises(ModelUnavailable, match="grepogram models remote --rerank"):
+        load_reranker(jev_config(confirmed=False))
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize(
+    "endpoint",
+    ["https://api.example.com/v1/systemone", "https://gateway.ai.cloudflare.com/v1/a/g"],
+)
+def test_load_reranker_refuses_an_unknown_jev_host(endpoint: str) -> None:
+    with pytest.raises(ModelUnavailable, match=r"api\.typesafe\.ai"):
+        load_reranker(jev_config(endpoint))
