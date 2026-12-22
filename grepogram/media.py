@@ -24,11 +24,10 @@ against ``[media] max_download_mb``, download into a scratch directory, extract,
 whole batch at once so a flood wait keeps what the run earned. The temp file goes in a
 ``finally``, whatever happened.
 
-Photos read remotely (``[media] ocr_provider = "azure"``) change two things. While that
-provider cannot be used and Vision cannot stand in, photos are left pending with a warning
-rather than parked, so a confirmation is all they wait for. And a failure of the endpoint
-itself stops the whole pass before anything more is downloaded; the photo that met it stays
-pending.
+Photos read remotely (``[media] ocr_provider = "azure"``) change two things. While that provider
+cannot be used and Vision cannot stand in, photos are parked as ``MEDIA_DISABLED`` with a warning,
+and a later run queues them again by itself. A failure of the endpoint stops photos for the run,
+not documents (:class:`_Photos`).
 
 A batch that read something ends by cutting the units holding those messages again
 (:func:`grepogram.units.invalidate_units_for`, once per batch) and indexing the delta. That is
@@ -256,7 +255,8 @@ async def run(
 class _Photos:
     """What remote OCR's failures have cost this run.
 
-    A 5xx or a timeout may be about the one photo: it is set aside (``suspect``) and the next
+    A 5xx, a timeout, a broken-off connection or an unusable answer may be about the one photo:
+    it is set aside (``suspect``) and the next
     one tried. When that one is read, the suspect is marked failed; when it fails the same way,
     the suspect is marked failed too and photos stop for the run, so a photo the service cannot
     swallow never holds the queue for good. Any other failure is the endpoint's and stops photos
@@ -270,7 +270,11 @@ class _Photos:
     def failed(self, row_id: int, exc: remote.RemoteError) -> int | None:
         """Record one photo's failure; the row to mark failed for it, if any."""
         self.failure = exc
-        tied = isinstance(exc, remote.RemoteTimeout) or (exc.status or 0) >= 500
+        # not remote.may_be_input: a 404, a wrong endpoint URL, would mark a photo every run
+        tied = (
+            isinstance(exc, remote.RemoteTimeout | remote.RemoteBroken | remote.RemoteMalformed)
+            or (exc.status or 0) >= 500
+        )
         if not tied:
             self.stopped = exc
             return None
@@ -320,9 +324,7 @@ def _flood_warning(seconds: int) -> str:
 
 
 def _queue_left(
-    conn: sqlite3.Connection,
-    reachable: list[int],
-    cut_off: list[int],
+    conn: sqlite3.Connection, reachable: list[int], cut_off: list[int]
 ) -> tuple[int, int, list[int]]:
     """What the queue still holds: what a next run could read, what none can, and ``cut_off``,
     the chats holding pending media that no connected account reaches — ``reachable`` being the

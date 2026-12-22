@@ -20,7 +20,7 @@ import pytest
 from grepogram import extract, remote
 from grepogram.extract import EXTRACT_MAX_CHARS, ExtractError
 from grepogram.models import Config, MediaCfg
-from tests.fakes import FakeClient, make_message
+from tests.fakes import FakeClient, make_message, with_consent
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SAMPLE_PDF = FIXTURES / "sample.pdf"
@@ -783,8 +783,7 @@ def _azure_cfg(*, confirmed: bool = True) -> Config:
     )
     if not confirmed:
         return cfg
-    value = remote.consent_value(cfg, "ocr")
-    return dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr_consent=value))
+    return with_consent(cfg, "ocr")
 
 
 @pytest.fixture

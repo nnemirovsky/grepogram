@@ -10,6 +10,7 @@ paths:
   - "tests/test_rerank*.py"
   - "tests/test_remote.py"
   - "tests/test_index_dense.py"
+  - "tests/test_index_remote_pass.py"
 ---
 
 # Local models
@@ -52,10 +53,34 @@ paths:
   Several requests of one `score` share one query budget (`HttpReranker`, TEI). Jev gets one call
   per `score`, because probabilities of separate calls do not share a scale: cut the texts, do not
   split.
-- A remote slice of `index.embed_dirty_units` is one request, so each answer is committed and a
-  budgeted pass overruns by one request at most. A refused request (`remote.REFUSED_INPUT`) is
-  probed with grepogram's own word, then taken one by one; a refused unit stays dirty. Never let one
-  unit block the queue.
+- A remote pass of `index.embed_dirty_units` (`index._RemotePass`) sends one request per slice, so
+  each answer is committed. Keep these:
+  - a request starts at one unit and at most doubles, as far as the last one's time says the next
+    fits in half of what it may take, timing the answered attempt only (no wait or backoff). A
+    request that was taken apart for nothing halves the limit, and a run of successes doubles it
+    back (`GROW_AFTER`, twice as long after each cut). A budgeted pass samples
+    `PARITY_MIN_SAMPLE` parity texts. Nothing about an endpoint's speed is kept between passes;
+  - a failure `remote.may_be_input` accepts is probed with grepogram's own word: probe failed, the
+    pass stops and nothing is marked, else the units go one by one. Every other failure stops at
+    once. A new kind of `RemoteError` decides which side it is on. Without a budget, a request and
+    probe that both time out are followed once by much smaller requests;
+  - a failed unit is remembered in `units.embed_failed` under `OpenAIEmbedder.failure_key`. A
+    budgeted pass skips it, an import's included (`SyncBudget()`), an unbudgeted one retries it
+    last. Without a limit a unit sent alone gets one try (`input_tries`). A change that alters
+    what the endpoint is sent goes into the key;
+  - a request broken off with no connection after it (`remote.request` then raises
+    `RemoteBroken`, and the probe gets no answer) may have killed the server. Its units get
+    `units.embed_slow`. While two or more units wait with it, every request holds one unit, and one
+    that was already marked and breaks the server alone is marked failed. A parity request that
+    does this marks its embedded units (`db.parity_broke_off`), and the sample then goes one text
+    per request;
+  - `units.embed_slow` also counts how often a budget ran out on a unit sent alone: such units go
+    after the others, one by one. One is marked failed only when it had half of the budget the run
+    was given (`Budget.seconds`), not of what the fetch left;
+  - five failures in a row that are not refusals are followed by a probe: answered, the pass goes
+    on, else it stops and unmarks them. Time is bounded by what failures cost since the last success
+    (`FAILURES_LOST_S`), never by a number of failing units. A long pass logs counts, no text;
+  - a rate limit is waited out inside the pass (`wait=`), never by running the pass again.
 - `index.ensure_embedding_space(reembed=True)` asks the embedder before it drops any vector. Keep
   that order: a refused key must not cost the dense index.
 - A `RemoteError` reason is a string written here, with counts at most. Do not chain a decoding or
@@ -69,8 +94,10 @@ paths:
   never by the provider.
 - A local copy that is not the bulk embedder is a `QueryEmbedder`, and that type is what makes
   `index.check_query_parity` run, before a dense search and before a write. A remote bulk embedder
-  runs the same check once the index holds vectors, except on `--reembed`. When the check fails, or
-  there is no vector to compare with, a pass leaves the units unembedded. It must not write them
+  runs the same check once the index holds vectors, except on `--reembed`. A local copy's result is
+  kept, passing or not. A remote endpoint can change behind the same settings, so a writing pass
+  measures it again and a search keeps a failure only for `index.PARITY_RETRY_S`. When the check
+  fails, or there is no vector to compare with, a pass leaves the units unembedded. It must not write them
   anyway (the index would later pass its own check) and must not fall back to the bulk embedder (the
   user was told it does not get them).
 - `index.QUERY_PARITY_MIN` is measured; the figures are in its docstring. Change it only with new

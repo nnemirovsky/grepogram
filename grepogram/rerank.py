@@ -219,12 +219,14 @@ class HttpReranker:
             chunk = texts[start : start + TEI_BATCH]
             left = deadline - time.monotonic()
             if left <= 0:
-                raise remote.malformed(self._client, "no time left in the query budget")
+                raise remote.RemoteTimeout(
+                    self._client.base_url.host, reason="no time left in the query budget"
+                )
             answer = remote.post_json(
                 self._client,
                 "rerank",
                 {"query": query, "texts": chunk, "raw_scores": False, "truncate": True},
-                budget=remote.Budget(tries=remote.QUERY_BUDGET.tries, seconds=left),
+                budget=remote.RequestBudget(tries=remote.QUERY_BUDGET.tries, seconds=left),
             )
             scores += self._scores(answer, "score", len(chunk))
         return scores
@@ -300,8 +302,9 @@ class JevReranker:
         fixed = len(query) + len(json.dumps(questions))
         room = int((JEV_WINDOW_TOKENS - JEV_MARGIN_TOKENS) * JEV_CHARS_PER_TOKEN) - fixed
         if room < len(texts):
-            raise remote.malformed(
-                self._client, f"the query and {len(texts)} questions leave no room for the texts"
+            raise remote.RemoteError(
+                self._client.base_url.host,
+                reason=f"the query and {len(texts)} questions leave no room for the texts",
             )
         return fit_to_budget(texts, room)
 

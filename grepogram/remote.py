@@ -132,6 +132,14 @@ class RemoteTimeout(RemoteError):
     """The endpoint took longer than the call allows; what was sent may be why."""
 
 
+class RemoteBroken(RemoteError):
+    """The endpoint took the request and broke off the connection; what was sent may be why."""
+
+
+class RemoteMalformed(RemoteError):
+    """A successful answer that cannot be used; what was sent may be why."""
+
+
 class RemoteAuthError(RemoteError):
     """The endpoint refused the key (401 or 403); every further call would fail the same way."""
 
@@ -156,22 +164,36 @@ type Guard = Callable[[], None]
 """Raises :class:`ConsentWithdrawn` when the next request must not be sent."""
 
 
+def may_be_input(exc: RemoteError) -> bool:
+    """Whether a failure may be about what was sent, so that another text could still be taken.
+
+    A refused key, a rate limit, a withdrawn confirmation, a redirect and a connection that was
+    never made are not."""
+    if isinstance(exc, RemoteAuthError | RemoteQuotaError | ConsentWithdrawn):
+        return False
+    if isinstance(exc, RemoteTimeout | RemoteBroken | RemoteMalformed):
+        return True
+    return exc.status is not None and exc.status >= 400
+
+
 def explain(exc: RemoteError) -> str:
     """The failure and what to do about it, for a warning."""
     return f"{exc}; {exc.hint}"
 
 
 @dataclass(frozen=True, slots=True)
-class Budget:
+class RequestBudget:
     """How hard :func:`request` tries: at most ``tries`` calls, ``seconds`` for all of them."""
 
     tries: int
     seconds: float
+    input_tries: int | None = None
+    """The tries of a failure :func:`may_be_input` accepts, when that is not ``tries``."""
 
 
-QUERY_BUDGET = Budget(tries=2, seconds=5.0)
+QUERY_BUDGET = RequestBudget(tries=2, seconds=5.0)
 """Someone is waiting on a search, which has a fallback: give up fast."""
-BACKGROUND_BUDGET = Budget(tries=3, seconds=30.0)
+BACKGROUND_BUDGET = RequestBudget(tries=3, seconds=30.0)
 """The embedding pass and OCR."""
 
 
@@ -203,24 +225,14 @@ def open_client(
     """
     if not confirmed(cfg, kind):
         raise ModelUnavailable(f"{_NOT_CONFIRMED[kind]}; run `grepogram models remote --{kind}`")
-    models, media = cfg.models, cfg.media
-    auth: AuthStyle
-    if kind == "embed":
-        key_env, auth = models.embed_api_key_env, models.embed_auth
-        setting = "models.embed_api_key_env"
-    elif kind == "rerank":
-        key_env, auth = models.rerank_api_key_env, models.rerank_auth
-        setting = "models.rerank_api_key_env"
-    else:
-        key_env, auth = media.ocr_api_key_env, "subscription-key"
-        setting = "media.ocr_api_key_env"
+    current = settings(cfg, kind)
     built = client(
-        settings(cfg, kind).endpoint,
-        key_env,
-        auth,
+        current.endpoint,
+        current.api_key_env,
+        current.auth,
         transport,
         guard=consent_guard(cfg, kind),
-        setting=setting,
+        setting=current.key_setting,
     )
     # closed once nothing holds the model, so never under a call still using it
     weakref.finalize(owner, built.close)
@@ -233,8 +245,8 @@ def client(
     auth: AuthStyle,
     transport: httpx.BaseTransport | None = None,
     *,
-    guard: Guard | None,
-    setting: str = "api_key_env",
+    guard: Guard,
+    setting: str,
 ) -> httpx.Client:
     """An HTTP client for ``endpoint``, with the key of the environment variable ``api_key_env``.
 
@@ -269,7 +281,7 @@ def client(
             headers["Ocp-Apim-Subscription-Key"] = key
 
     def before_send(request: httpx.Request) -> None:
-        if guard is not None and request.method == "POST":
+        if request.method == "POST":
             guard()
 
     try:
@@ -294,7 +306,7 @@ def request(
     method: str,
     path: str,
     *,
-    budget: Budget,
+    budget: RequestBudget,
     json: object = None,
 ) -> httpx.Response:
     """One call to ``path`` under the client's endpoint (``""`` is the endpoint itself). A full
@@ -304,7 +316,9 @@ def request(
     A 429, a 5xx and a failure to reach the host are retried within ``budget``, after the
     ``Retry-After`` the server names; when that wait does not fit what is left, the failure is
     raised at once. Returns a 2xx response, else raises :class:`RemoteAuthError`,
-    :class:`RemoteQuotaError` or :class:`RemoteError`.
+    :class:`RemoteQuotaError` or :class:`RemoteError`, which is :class:`RemoteBroken` when an
+    attempt was broken off and a retry then could not connect. The response's ``took`` extension
+    is how long the answered attempt took, the waits and tries before it left out.
     """
     import httpx
 
@@ -318,10 +332,12 @@ def request(
     deadline = time.monotonic() + budget.seconds
     remaining = budget.seconds
     attempt = 0
+    broke_off = False
     while True:
         attempt += 1
         wait: float | None = None
         retryable = True
+        sent = time.monotonic()
         try:
             with client.stream(
                 method,
@@ -330,10 +346,21 @@ def request(
                 timeout=httpx.Timeout(remaining, connect=min(remaining, CONNECT_TIMEOUT_S)),
             ) as response:
                 if response.is_success:
-                    return _whole(response, host, deadline)
+                    whole = _whole(response, host, deadline)
+                    whole.extensions["took"] = time.monotonic() - sent
+                    return whole
         except httpx.RequestError as exc:
             slow = isinstance(exc, httpx.ReadTimeout | httpx.WriteTimeout)
-            error = (RemoteTimeout if slow else RemoteError)(host, reason=type(exc).__name__)
+            broken = isinstance(exc, httpx.ReadError | httpx.WriteError | httpx.RemoteProtocolError)
+            # no connection after a broken one: the server may have died on the request
+            broke_off = broke_off or broken
+            unreachable = isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
+            kind = RemoteError
+            if slow:
+                kind = RemoteTimeout
+            elif broken or (broke_off and unreachable):
+                kind = RemoteBroken
+            error = kind(host, reason=type(exc).__name__)
             retryable = isinstance(exc, httpx.TransportError)
         else:
             status = response.status_code
@@ -347,7 +374,10 @@ def request(
             else:
                 error = RemoteError(host, status)
                 retryable = status >= 500
-        if not retryable or attempt >= budget.tries:
+        tries = budget.tries
+        if budget.input_tries is not None and may_be_input(error):
+            tries = budget.input_tries
+        if not retryable or attempt >= tries:
             raise error
         if wait is None:
             wait = BACKOFF_S * 2 ** (attempt - 1)
@@ -377,7 +407,7 @@ def _whole(response: httpx.Response, host: str, deadline: float) -> httpx.Respon
     return httpx.Response(response.status_code, headers=headers, content=bytes(body))
 
 
-def post_json(client: httpx.Client, path: str, payload: object, *, budget: Budget) -> Any:
+def post_json(client: httpx.Client, path: str, payload: object, *, budget: RequestBudget) -> Any:
     """:func:`request` as a ``POST`` of ``payload``, returning the decoded JSON answer."""
     return decode(client, request(client, "POST", path, budget=budget, json=payload))
 
@@ -388,15 +418,15 @@ def decode(client: httpx.Client, response: httpx.Response) -> Any:
         return response.json()
     except (ValueError, RecursionError):
         # not chained: a decoding error keeps the whole body
-        raise RemoteError(
+        raise RemoteMalformed(
             client.base_url.host, response.status_code, "the answer is not JSON"
         ) from None
 
 
-def malformed(client: httpx.Client, reason: str) -> RemoteError:
+def malformed(client: httpx.Client, reason: str, status: int | None = None) -> RemoteMalformed:
     """The error for an answer of the wrong shape. ``reason`` is written here and holds counts
     only, never anything the server sent."""
-    return RemoteError(client.base_url.host, reason=reason)
+    return RemoteMalformed(client.base_url.host, status, reason)
 
 
 def by_index(client: httpx.Client, items: object, count: int, noun: str) -> list[dict[str, Any]]:
@@ -450,19 +480,43 @@ class RemoteSettings:
     endpoint: str
     model: str
     consent: str
+    api_key_env: str
+    auth: AuthStyle
+    key_setting: str
+    """The config key that names the key's variable."""
 
 
 def settings(cfg: Config, kind: RemoteKind) -> RemoteSettings:
     models, media = cfg.models, cfg.media
     if kind == "embed":
         return RemoteSettings(
-            models.embed_provider, models.embed_endpoint, models.embed, models.embed_consent
+            models.embed_provider,
+            models.embed_endpoint,
+            models.embed,
+            models.embed_consent,
+            models.embed_api_key_env,
+            models.embed_auth,
+            "models.embed_api_key_env",
         )
     if kind == "rerank":
         return RemoteSettings(
-            models.rerank_provider, models.rerank_endpoint, models.rerank, models.rerank_consent
+            models.rerank_provider,
+            models.rerank_endpoint,
+            models.rerank,
+            models.rerank_consent,
+            models.rerank_api_key_env,
+            models.rerank_auth,
+            "models.rerank_api_key_env",
         )
-    return RemoteSettings(media.ocr_provider, media.ocr_endpoint, OCR_MODEL, media.ocr_consent)
+    return RemoteSettings(
+        media.ocr_provider,
+        media.ocr_endpoint,
+        OCR_MODEL,
+        media.ocr_consent,
+        media.ocr_api_key_env,
+        "subscription-key",
+        "media.ocr_api_key_env",
+    )
 
 
 def fingerprint(

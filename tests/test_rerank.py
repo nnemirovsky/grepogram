@@ -32,6 +32,7 @@ from grepogram.rerank import (
     fit_to_budget,
     load_reranker,
 )
+from tests.fakes import with_consent
 
 QUERY_RU = "Как открыть счёт в банке без DNI?"
 RU_BANK = "Открыл счёт в банке Galicia без DNI, только с паспортом"
@@ -449,8 +450,7 @@ def remote_config(flavor: HttpFlavor, *, confirmed: bool = True) -> Config:
         rerank_api_key_env=KEY_ENV,
     )
     if confirmed:
-        consent = remote.fingerprint("rerank", flavor, models.rerank_endpoint, models.rerank)
-        models = replace(models, rerank_consent=consent)
+        return with_consent(Config(models=models), "rerank")
     return Config(models=models)
 
 
@@ -539,9 +539,11 @@ def test_tei_wire_format_is_chunked_to_the_server_limit() -> None:
 @pytest.mark.usefixtures("key")
 def test_tei_chunks_share_one_query_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [100.0]
-    budgets: list[remote.Budget] = []
+    budgets: list[remote.RequestBudget] = []
 
-    def post_json(client: object, path: str, payload: Any, *, budget: remote.Budget) -> object:
+    def post_json(
+        client: object, path: str, payload: Any, *, budget: remote.RequestBudget
+    ) -> object:
         budgets.append(budget)
         clock[0] += 3.0
         return [{"index": i, "score": 0.5} for i in range(len(payload["texts"]))]
@@ -652,8 +654,7 @@ def jev_config(
         rerank_api_key_env=KEY_ENV,
     )
     if confirmed:
-        consent = remote.fingerprint("rerank", "jev", endpoint, model)
-        models = replace(models, rerank_consent=consent)
+        return with_consent(Config(models=models), "rerank")
     return Config(models=models)
 
 
@@ -902,9 +903,11 @@ def test_withdrawing_stops_tei_before_its_second_request(tmp_path: Path) -> None
 def test_a_rerank_call_uses_the_query_budget(
     provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    budgets: list[remote.Budget] = []
+    budgets: list[remote.RequestBudget] = []
 
-    def post_json(client: object, path: str, payload: Any, *, budget: remote.Budget) -> object:
+    def post_json(
+        client: object, path: str, payload: Any, *, budget: remote.RequestBudget
+    ) -> object:
         budgets.append(budget)
         raise RemoteError("api.example.com", reason="enough")
 

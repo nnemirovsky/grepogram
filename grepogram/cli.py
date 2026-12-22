@@ -876,8 +876,8 @@ def _embed_imported(conn: sqlite3.Connection, embedder: Embedder | None) -> int 
     if embedder is None:
         return None
     try:
-        index.ensure_embedding_space(conn, embedder)
-        return index.embed_dirty_units(conn, embedder)
+        # a budget with no limit: units a remote endpoint already failed on wait for `embed`
+        return index.embed_dirty_units(conn, embedder, budget=sync.SyncBudget())
     except index.EmbeddingSpaceMismatch as exc:
         typer.echo(f"warning: dense index not updated: {exc}", err=True)
         return None
@@ -937,15 +937,17 @@ def embed_cmd(
         try:
             with sync.SyncLock(paths):
                 pending: int | None = None
-                patiently = _QuotaWaits()
+                patiently = _QuotaWaits(conn)
                 try:
-                    patiently(
-                        functools.partial(
-                            index.ensure_embedding_space, conn, embedder, reembed=reembed
+                    if reembed:
+                        index.ensure_embedding_space(
+                            conn,
+                            embedder,
+                            reembed=True,
+                            send=index.waiting(embedder.embed, patiently),
                         )
-                    )
                     pending = db.count_dirty_units(conn)
-                    patiently(functools.partial(index.embed_dirty_units, conn, embedder))
+                    index.embed_dirty_units(conn, embedder, wait=patiently)
                 except RemoteError as exc:
                     _fail_embedding(conn, exc, pending)
                 remaining = db.count_dirty_units(conn)
@@ -957,9 +959,9 @@ def embed_cmd(
     count = pending - remaining
     if remaining:
         fail(
-            f"embedded {count} units, {remaining} remain: the endpoint refused their text",
-            hint="a lower [models] max_seq_length sends less of each; `grepogram embed` tries "
-            "them again",
+            f"embedded {count} units, {remaining} remain: the endpoint works but failed on "
+            "their text, so they are set aside",
+            hint=index.SET_ASIDE_HINT,
         )
     if count:
         typer.echo(f"embedded {count} units {space}")
@@ -970,29 +972,33 @@ def embed_cmd(
 QUOTA_WAIT_MAX_S = 90.0
 """The longest ``Retry-After`` `grepogram embed` waits out: a per-minute limit."""
 QUOTA_WAIT_TOTAL_S = 900.0
-"""How long one `grepogram embed` waits for rate limits in all before it gives up."""
+"""How long `grepogram embed` waits for rate limits with nothing done in between before it gives
+up."""
 
 
 class _QuotaWaits:
-    """Run an embedding step, waiting out per-minute rate limits and running it again: nobody is
-    waiting on a search, and what was stored stays stored."""
+    """Waits out per-minute rate limits for `grepogram embed`, the request then sent again:
+    nobody is waiting on a search. The total is counted anew once a unit was embedded or given
+    up on."""
 
-    def __init__(self) -> None:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
         self.left = QUOTA_WAIT_TOTAL_S
+        self.seen: tuple[int, int] | None = None
 
-    def __call__(self, step: Callable[[], object]) -> None:
-        while True:
-            try:
-                step()
-                return
-            except RemoteQuotaError as exc:
-                asked = exc.retry_after
-                if asked is None or asked > QUOTA_WAIT_MAX_S or asked > self.left:
-                    raise
-                wait = max(asked, 1.0)
-                typer.echo(f"rate limited by {exc.host}; waiting {wait:.0f} s", err=True)
-                time.sleep(wait)
-                self.left -= wait
+    def __call__(self, exc: RemoteQuotaError) -> bool:
+        seen = db.embed_progress(self.conn)
+        if self.seen is not None and seen != self.seen:
+            self.left = QUOTA_WAIT_TOTAL_S
+        self.seen = seen
+        asked = exc.retry_after
+        if asked is None or asked > QUOTA_WAIT_MAX_S or asked > self.left:
+            return False
+        wait = max(asked, 1.0)
+        typer.echo(f"rate limited by {exc.host}; waiting {wait:.0f} s", err=True)
+        time.sleep(wait)
+        self.left -= wait
+        return True
 
 
 def _fail_embedding(conn: sqlite3.Connection, exc: RemoteError, pending: int | None) -> NoReturn:
@@ -1836,10 +1842,11 @@ _UNIT_PARTS = (
 
 def _embed_sends(cfg: Config) -> list[str]:
     """What a confirmed remote embedder is sent."""
+    withheld = remote.withheld_from(cfg, "embed")
     when = (
         "on `grepogram embed`, which sends whatever has no vector yet; what a sync or an import "
         "adds, in a research run too, is embedded on this machine and not sent then"
-        if cfg.models.sync_embedder == "query"
+        if "sync" in withheld
         else "after each sync, including the one the MCP server runs before a search when the "
         "index is stale, after an import, in a research run and on `grepogram embed`"
     )
@@ -1847,7 +1854,7 @@ def _embed_sends(cfg: Config) -> list[str]:
         "the text of every indexed message, private chats and other people's messages "
         f"included, {_UNIT_PARTS} ({when})"
     ]
-    if cfg.models.query_provider != "local":
+    if "queries" not in withheld:
         sends.append(
             "every search query; a search may also send a few stored messages, to check the "
             "endpoint against the stored vectors"
@@ -1872,7 +1879,7 @@ def _sent_to(cfg: Config, kind: RemoteKind) -> list[str]:
 
 def _withheld(cfg: Config, kind: RemoteKind) -> list[str]:
     """What a ``kind`` model is not sent, where a reader could take silence for more."""
-    if kind != "embed" or cfg.models.query_provider != "local":
+    if "queries" not in remote.withheld_from(cfg, kind):
         return []
     return [
         "search queries: they are embedded on this machine. This is about the embedder only: a "
@@ -1961,8 +1968,9 @@ def models_status(as_json: JsonOption = False) -> None:
             "confirmed": remote.confirmed(cfg, kind),
         }
     remote_embed = cfg.models.embed_provider != "local"
-    queries = remote_embed and cfg.models.query_provider != "local"
-    synced = remote_embed and cfg.models.sync_embedder == "bulk"
+    withheld = remote.withheld_from(cfg, "embed")
+    queries = remote_embed and "queries" not in withheld
+    synced = remote_embed and "sync" not in withheld
     document["embed"]["queries_embedded_by"] = "remote" if queries else "local"
     document["embed"]["sync_embedded_by"] = "remote" if synced else "local"
     if as_json:

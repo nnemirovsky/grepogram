@@ -31,6 +31,7 @@ from grepogram.embed import (
 )
 from grepogram.models import Config, ModelsCfg, SyncEmbedder
 from grepogram.remote import RemoteError
+from tests.fakes import with_consent
 
 RU_BANK = "Открыл счёт в банке Galicia без DNI, только с паспортом"
 RU_BANK_INFLECTED = "открываю счета в банках без dni по паспорту"
@@ -587,15 +588,6 @@ KEY = "test-key-value"
 SECRET_TEXT = "встречаемся у банка в пять"
 
 
-def confirm(cfg: Config) -> Config:
-    """``cfg`` with the consent ``grepogram models remote --embed`` would write."""
-    models = cfg.models
-    consent = remote.fingerprint(
-        "embed", models.embed_provider, models.embed_endpoint, models.embed
-    )
-    return replace(cfg, models=replace(models, embed_consent=consent))
-
-
 UNCONFIRMED = Config(
     models=ModelsCfg(
         embed="text-embedding-test",
@@ -605,7 +597,7 @@ UNCONFIRMED = Config(
         embed_dim=2,
     )
 )
-CONFIRMED = confirm(UNCONFIRMED)
+CONFIRMED = with_consent(UNCONFIRMED, "embed")
 
 
 @pytest.fixture
@@ -718,13 +710,15 @@ def test_openai_refuses_a_non_finite_value(value: str) -> None:
 
 @pytest.mark.usefixtures("key")
 def test_openai_query_and_background_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
-    budgets: list[remote.Budget] = []
+    budgets: list[remote.RequestBudget] = []
 
-    def post_json(client: object, path: str, payload: object, *, budget: remote.Budget) -> object:
+    def request(
+        client: object, method: str, path: str, *, budget: remote.RequestBudget, json: object
+    ) -> httpx.Response:
         budgets.append(budget)
-        return {"data": [item(0)]}
+        return httpx.Response(200, json={"data": [item(0)]}, extensions={"took": 0.0})
 
-    monkeypatch.setattr(remote, "post_json", post_json)
+    monkeypatch.setattr(remote, "request", request)
     embedder = Endpoint().embedder()
     embedder.embed_query("q")
     embedder.embed(["d"])

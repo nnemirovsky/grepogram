@@ -27,7 +27,7 @@ from telethon import errors
 from telethon.tl import functions, types
 from telethon.tl.types import messages as tl_messages
 
-from grepogram import config, db, embed, filters, index, remote, research, research_db, units
+from grepogram import config, db, embed, filters, index, research, research_db, units
 from grepogram import mcp as tools
 from grepogram import rerank as reranking
 from grepogram import search as retrieval
@@ -56,6 +56,7 @@ from grepogram.sources import AmbiguousTarget
 from grepogram.sync import SyncInProgress, SyncLock
 from grepogram.tg import AuthRequired, SessionError, SessionMissing
 from tests.fakes import (
+    DyingEndpoint,
     FailingEmbedder,
     FakeClient,
     FakeWorld,
@@ -65,6 +66,8 @@ from tests.fakes import (
     make_folder,
     make_user,
     no_discussion,
+    openai_embedder,
+    with_consent,
 )
 from tests.fixtures import chat_ru, tl, two_accounts
 
@@ -2390,9 +2393,7 @@ def test_state_reloads_a_remote_embedder_when_its_settings_change(
         embed_api_key_env="GREPOGRAM_TEST_KEY",
         embed_dim=2,
     )
-    consent = remote.fingerprint(
-        "embed", models.embed_provider, models.embed_endpoint, models.embed
-    )
+    consent = with_consent(replace(CFG, models=models), "embed").models.embed_consent
 
     def saved(**changes: Any) -> Config:
         state.save_config(replace(CFG, models=replace(models, **changes)))
@@ -2465,6 +2466,12 @@ def _vectors(conn: sqlite3.Connection) -> None:
     index.embed_dirty_units(conn, FakeEmbedder())
 
 
+def _dead_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The configured embedder is a remote one whose endpoint answers nothing."""
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: openai_embedder(DyingEndpoint(), 32))
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+
 async def test_search_over_a_failing_endpoint_returns_hits_and_a_warning(
     state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2485,15 +2492,15 @@ async def test_an_auto_sync_whose_embedding_fails_still_answers(
     stale: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _vectors(conn)
-    db.reset_embedded(conn)
+    conn.execute("UPDATE units SET dirty = 1 WHERE id = (SELECT max(id) FROM units)")
     pending = db.count_dirty_units(conn)
-    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+    _dead_endpoint(monkeypatch)
 
     result = await tools.search("DNI", rerank=False)
 
     assert result["hits"] and result["synced"] is True
-    assert result["warnings"][0].startswith("auto-sync: embedding stopped: api.example.com")
-    assert result["warnings"][-1].startswith("dense search unavailable: api.example.com")
+    assert result["warnings"][0].startswith("auto-sync: embedding stopped: tei")
+    assert result["warnings"][-1].startswith("dense search unavailable: tei")
     assert db.count_dirty_units(conn) >= pending
     assert not conn.in_transaction
 
@@ -2501,12 +2508,12 @@ async def test_an_auto_sync_whose_embedding_fails_still_answers(
 async def test_the_sync_tool_reports_a_failing_endpoint_as_a_warning(
     state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(embed, "load_embedder", lambda cfg: FailingEmbedder())
+    _dead_endpoint(monkeypatch)
 
     result = await tools.sync()
 
     assert "error" not in result
-    assert any(w.startswith("embedding stopped: api.example.com") for w in result["warnings"])
+    assert any(w.startswith("embedding stopped: tei") for w in result["warnings"])
     assert db.count_dirty_units(conn) > 0
 
 
@@ -2535,10 +2542,7 @@ def test_a_key_pasted_as_the_variable_name_stays_out_of_results_and_the_log(
         embed_api_key_env="SECRET123abc",
         embed_dim=FAKE_DIM,
     )
-    consent = remote.fingerprint(
-        "embed", models.embed_provider, models.embed_endpoint, models.embed
-    )
-    state.save_config(replace(CFG, models=replace(models, embed_consent=consent)))
+    state.save_config(with_consent(replace(CFG, models=models), "embed"))
 
     assert state.embedder() is None
     assert state.embed_error is not None and "models.embed_api_key_env" in state.embed_error
@@ -2570,8 +2574,7 @@ def _confirmed_split(**changes: Any) -> ModelsCfg:
         query_provider="local",
         **changes,
     )
-    consent = remote.consent_value(replace(CFG, models=models), "embed")
-    return replace(models, embed_consent=consent)
+    return with_consent(replace(CFG, models=models), "embed").models
 
 
 def _split_models(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
@@ -2622,8 +2625,7 @@ def test_state_reloads_the_reranker_once_it_is_confirmed(
     with pytest.raises(ModelUnavailable, match="models remote --rerank"):
         state.load_reranker(state.config())
 
-    consent = remote.consent_value(replace(CFG, models=models), "rerank")
-    state.save_config(replace(CFG, models=replace(models, rerank_consent=consent)))
+    state.save_config(with_consent(replace(CFG, models=models), "rerank"))
 
     assert state.load_reranker(state.config()).name == models.rerank
 

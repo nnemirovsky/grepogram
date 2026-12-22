@@ -7,6 +7,7 @@ from the fixtures registered on it, and the committed ``sample.pdf`` is what a d
 import dataclasses
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from grepogram.models import (
 )
 from grepogram.paths import Paths
 from grepogram.sync import SyncBudget
-from tests.fakes import FakeClient, FakeWorld, make_channel, make_dialog, make_user
+from tests.fakes import FakeClient, FakeWorld, make_channel, make_dialog, make_user, with_consent
 from tests.fixtures import tl
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -1635,8 +1636,7 @@ def _azure(monkeypatch: pytest.MonkeyPatch, *, confirmed: bool = True) -> Config
     )
     if not confirmed:
         return cfg
-    consent = remote.consent_value(cfg, "ocr")
-    return dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr_consent=consent))
+    return with_consent(cfg, "ocr")
 
 
 def _service(
@@ -1653,6 +1653,14 @@ def _service(
             raise answer
         return answer
 
+    _serve(monkeypatch, handle)
+    return requests
+
+
+def _serve(
+    monkeypatch: pytest.MonkeyPatch, handle: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Every OCR client is answered by ``handle``, with no waiting."""
     monkeypatch.setattr(
         remote,
         "client",
@@ -1661,7 +1669,6 @@ def _service(
         ),
     )
     monkeypatch.setattr(time, "sleep", lambda _: None)
-    return requests
 
 
 def _photos(conn: sqlite3.Connection, *chat_ids: int) -> FakeClient:
@@ -1683,7 +1690,7 @@ def _downloads(client: FakeClient) -> int:
     "answer",
     [httpx.Response(401), httpx.Response(429, headers={"Retry-After": "900"}), httpx.Response(404)],
 )
-async def test_an_endpoint_failure_stops_the_pass_before_a_second_download(
+async def test_an_endpoint_failure_stops_photos_before_a_second_download(
     conn: sqlite3.Connection,
     scratch: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1755,17 +1762,24 @@ async def test_documents_are_read_while_the_ocr_endpoint_is_down(
 
 
 @pytest.mark.parametrize(
-    "failure", [httpx.Response(500), httpx.ReadTimeout("slow")], ids=["5xx", "timeout"]
+    "failing",
+    [
+        [httpx.Response(500)] * 3,
+        [httpx.ReadTimeout("slow")] * 3,
+        [httpx.RemoteProtocolError("dropped")] * 3,
+        [httpx.Response(202)],
+    ],
+    ids=["5xx", "timeout", "broken off", "unusable answer"],
 )
 async def test_a_photo_the_endpoint_fails_on_is_marked_once_the_next_one_is_read(
     conn: sqlite3.Connection,
     scratch: Path,
     monkeypatch: pytest.MonkeyPatch,
-    failure: httpx.Response | Exception,
+    failing: list[httpx.Response | Exception],
 ) -> None:
     client = _photos(conn, CHAT_ID)
     cfg = _azure(monkeypatch)
-    _service(monkeypatch, failure, failure, failure, _accepted(), _read_as("text"))
+    _service(monkeypatch, *failing, _accepted(), _read_as("text"))
     report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
     assert (report.extracted, report.failed, report.remaining) == (1, 1, 0)
     assert _states(conn) == {1: db.MEDIA_FAILED, 2: db.MEDIA_EXTRACTED}
@@ -1858,29 +1872,19 @@ async def test_a_confirmation_withdrawn_between_photos_stops_the_pass(
     client = _photos(conn, CHAT_ID)
     paths = Paths.under(tmp_path / "home")
     config.save(_azure(monkeypatch), paths)
-    location = "https://ocr.cognitiveservices.azure.com/results/1"
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.method == "GET":
-            done = {"status": "succeeded", "analyzeResult": {"content": "text"}}
-            return httpx.Response(200, json=done)
+            return _read_as("text")
         config.update(
             paths,
             lambda c: dataclasses.replace(c, media=dataclasses.replace(c.media, ocr_consent="")),
         )
-        return httpx.Response(202, headers={"Operation-Location": location})
+        return _accepted()
 
-    real = remote.client
-    monkeypatch.setattr(
-        remote,
-        "client",
-        lambda endpoint, env, auth, transport=None, **kwargs: real(
-            endpoint, env, auth, httpx.MockTransport(handle), **kwargs
-        ),
-    )
-    monkeypatch.setattr(time, "sleep", lambda _: None)
+    _serve(monkeypatch, handle)
 
     report = await media.run(conn, {DEFAULT_ACCOUNT: client}, config.load(paths), SyncBudget())
 
@@ -1916,12 +1920,16 @@ async def test_vision_stands_in_for_azure_and_says_so_while_photos_wait(
     assert any("macOS Vision instead" in w for w in report.warnings) is warned
 
 
-async def test_photos_held_while_azure_was_off_limits_are_queued_again_when_ocr_is_off(
+async def test_photos_held_while_azure_was_off_limits_stay_held_while_ocr_is_off(
     conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = _photos(conn, CHAT_ID)
     cfg = _azure(monkeypatch, confirmed=False)
     await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
+    off = dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr=False))
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, off, SyncBudget())
+    assert (report.requeued, report.extracted) == (0, 0)
     assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
     _service(monkeypatch, _accepted(), _read_as("text"), _accepted(), _read_as("text"))
 

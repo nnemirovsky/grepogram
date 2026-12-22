@@ -3,7 +3,6 @@ import contextlib
 import copy
 import dataclasses
 import datetime as dt
-import functools
 import logging
 import sqlite3
 import stat
@@ -41,7 +40,7 @@ from grepogram.models import (
 from grepogram.paths import Paths
 from grepogram.sync import SyncBudget, SyncInProgress, SyncLock
 from tests.fakes import (
-    FailingEmbedder,
+    DyingEndpoint,
     FakeClient,
     FakeWorld,
     make_channel,
@@ -49,6 +48,7 @@ from tests.fakes import (
     make_folder,
     make_group,
     make_user,
+    openai_embedder,
 )
 from tests.fixtures import tl
 
@@ -5673,22 +5673,25 @@ async def test_an_endpoint_failure_ends_the_embedding_and_the_next_run_finishes_
     ]
     client = _client(messages={ARG_ID: history})
     cfg = _cfg(Source(chat="@arg_chat"))
-    monkeypatch.setattr(
-        index, "embed_dirty_units", functools.partial(index.embed_dirty_units, batch=1)
-    )
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
     await _run(client, conn, paths, cfg)
     units_total = db.count_dirty_units(conn)
     assert units_total >= 2
 
     async with tg.connected(client):
         report = await sync.sync_all(
-            {DEFAULT_ACCOUNT: client}, conn, cfg, paths, SyncBudget(None), FailingEmbedder(1)
+            {DEFAULT_ACCOUNT: client},
+            conn,
+            cfg,
+            paths,
+            SyncBudget(None),
+            openai_embedder(DyingEndpoint(1)),
         )
 
     pending = units_total - 1
     assert db.count_dirty_units(conn) == pending
     assert report.warnings == [
-        "embedding stopped: api.example.com: HTTP 503; check the endpoint (`grepogram models "
+        "embedding stopped: tei: HTTP 503; check the endpoint (`grepogram models "
         f"status`) and try again; {pending} units are not embedded yet, run `grepogram embed` "
         "or sync again"
     ]

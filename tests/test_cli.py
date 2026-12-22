@@ -1,5 +1,4 @@
 import dataclasses
-import functools
 import json
 import logging
 import os
@@ -8,7 +7,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, get_args
@@ -60,7 +58,7 @@ from grepogram.paths import Paths
 from grepogram.remote import RemoteAuthError, RemoteError, RemoteQuotaError
 from tests.conftest import file_mode
 from tests.fakes import (
-    FailingEmbedder,
+    DyingEndpoint,
     FakeClient,
     FakeWorld,
     make_channel,
@@ -69,6 +67,8 @@ from tests.fakes import (
     make_group,
     make_user,
     no_discussion,
+    openai_embedder,
+    with_consent,
 )
 from tests.fixtures import chat_ru, tl
 
@@ -2862,8 +2862,7 @@ def split_embedders_home(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]
         query_provider="local",
     )
     cfg = Config(models=models)
-    consent = remote.consent_value(cfg, "embed")
-    config.save(replace(cfg, models=replace(models, embed_consent=consent)), paths)
+    config.save(with_consent(cfg, "embed"), paths)
     _loaded_home(embedded=True)
     sent: list[httpx.Request] = []
 
@@ -3154,34 +3153,37 @@ def _dense_state() -> tuple[int, int, int]:
         conn.close()
 
 
-def _failing(monkeypatch: pytest.MonkeyPatch, embedder: FailingEmbedder) -> FailingEmbedder:
-    monkeypatch.setattr(embed, "load_embedder", lambda cfg: embedder)
-    monkeypatch.setattr(
-        index, "embed_dirty_units", functools.partial(index.embed_dirty_units, batch=1)
-    )
-    return embedder
+def _failing(monkeypatch: pytest.MonkeyPatch, endpoint: DyingEndpoint) -> DyingEndpoint:
+    """The configured embedder is a remote one that ``endpoint`` answers."""
+    monkeypatch.setattr(embed, "load_embedder", lambda cfg: openai_embedder(endpoint, 32))
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    return endpoint
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("failure", "error", "tries"),
     [
-        RemoteAuthError("api.example.com", 401, "the key was refused"),
-        RemoteError("api.example.com", reason="ConnectError"),
+        (401, RemoteAuthError("tei", 401, "the key was refused"), 1),
+        (httpx.ConnectError, RemoteError("tei", reason="ConnectError"), 3),
     ],
 )
 def test_reembed_against_a_dead_endpoint_keeps_the_stored_vectors(
-    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, error: RemoteError
+    tmp_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: int | type[httpx.RequestError],
+    error: RemoteError,
+    tries: int,
 ) -> None:
     total = _loaded_home(embedded=True)
     before = _dense_state()
-    embedder = _failing(monkeypatch, FailingEmbedder(error=error))
+    endpoint = _failing(monkeypatch, DyingEndpoint(failure=failure))
 
     result = runner.invoke(cli.app, ["embed", "--reembed"])
 
     assert result.exit_code == 1, result.output
     assert f"nothing was changed, the stored vectors are kept: {error}" in result.stderr
     assert f"hint: {error.hint}" in result.stderr
-    assert embedder.requests == [total]  # one request, as large as a slice would be
+    assert endpoint.requests == [min(total, 32)] * tries  # as large as a slice would be
     assert _dense_state() == before
 
 
@@ -3189,43 +3191,44 @@ def test_embed_reports_how_far_it_got_and_the_next_run_finishes(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     total = _loaded_home()
-    quota = RemoteQuotaError("api.example.com", 429, "rate or quota limit")
+    quota = RemoteQuotaError("tei", 429, "rate or quota limit")
     with monkeypatch.context() as patch:
-        _failing(patch, FailingEmbedder(2, quota))
+        _failing(patch, DyingEndpoint(2, 429))
         result = runner.invoke(cli.app, ["embed"])
 
     assert result.exit_code == 1, result.output
-    assert f"error: embedded 2 units, {total - 2} remain: {quota}" in result.stderr
+    assert f"error: embedded 3 units, {total - 3} remain: {quota}" in result.stderr
     assert f"hint: {quota.hint}; `grepogram embed` carries on from here" in result.stderr
-    assert _dense_state()[1] == total - 2
+    assert _dense_state()[1] == total - 3
 
+    _failing(monkeypatch, DyingEndpoint(total))
     result = runner.invoke(cli.app, ["embed"])
     assert result.exit_code == 0, result.output
-    assert f"embedded {total - 2} units" in result.stdout
+    assert f"embedded {total - 3} units" in result.stdout
 
 
 def test_a_reembed_that_fails_after_the_probe_counts_from_the_reset(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     total = _loaded_home(embedded=True)
-    _failing(monkeypatch, FailingEmbedder(2))
+    _failing(monkeypatch, DyingEndpoint(2))
 
     result = runner.invoke(cli.app, ["embed", "--reembed"])
 
     assert result.exit_code == 1, result.output
-    assert f"embedded 1 units, {total - 1} remain: api.example.com: HTTP 503" in result.stderr
+    assert f"embedded 1 units, {total - 1} remain: tei: HTTP 503" in result.stderr
     assert _dense_state()[:2] == (1, total - 1)
 
 
 def test_import_survives_a_failing_endpoint(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _failing(monkeypatch, FailingEmbedder())
+    _failing(monkeypatch, DyingEndpoint())
 
     result = runner.invoke(cli.app, ["import", str(EXPORT)])
 
     assert result.exit_code == 0, result.output
-    assert "warning: embedding stopped: api.example.com: HTTP 503; check" in result.stderr
+    assert "warning: embedding stopped: tei: HTTP 503; check" in result.stderr
     assert "next: grepogram embed" in result.stdout
     conn = db.connect(Paths.from_env())
     try:
@@ -3251,8 +3254,7 @@ def test_a_key_pasted_as_the_variable_name_stays_out_of_the_cli_and_the_log(
     monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
     paths = _remote_home(tmp_home, REMOTE_MODELS.replace('"EMBED_KEY"', '"SECRET123abc"'))
     cfg = config.load(paths)
-    consent = remote.consent_value(cfg, "embed")
-    config.save(replace(cfg, models=replace(cfg.models, embed_consent=consent)), paths)
+    config.save(with_consent(cfg, "embed"), paths)
 
     result = runner.invoke(cli.app, ["embed"])
 
@@ -3272,8 +3274,7 @@ def _remote_embed_home(
     _seed_unit(paths, "a unit")
     monkeypatch.setenv("EMBED_KEY", "test-key-value")
     cfg = config.load(paths)
-    consent = remote.consent_value(cfg, "embed")
-    config.save(replace(cfg, models=replace(cfg.models, embed_consent=consent)), paths)
+    config.save(with_consent(cfg, "embed"), paths)
     monkeypatch.setattr(
         embed,
         "load_embedder",

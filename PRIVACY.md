@@ -109,7 +109,8 @@ server of your own. Each is off until you both set it in `config.toml` and confi
   way to leave a chat out except not indexing it. It is sent after each sync (including the one the
   MCP server runs before a search when the index is stale), after an import, during a research run,
   and on `grepogram embed`. Every search query is sent too, and a search may send a few stored
-  pieces again, to check that the endpoint matches the stored vectors.
+  pieces again, to check that the endpoint matches the stored vectors. Every run that is about to
+  store new vectors does this, and a request that fails may be sent again piece by piece.
   - With `query_provider = "local"`, queries are embedded on your machine and the embedder does not
     receive them.
   - With `sync_embedder = "query"`, what a sync or an import adds is embedded on your machine.

@@ -18,6 +18,7 @@ from grepogram.remote import RemoteError
 from grepogram.rerank import FakeReranker
 from grepogram.search_eval import Query, evaluate, gains, mrr, ndcg, percentile
 from tests.conftest import file_mode
+from tests.fakes import with_consent
 from tests.fixtures import chat_ru
 
 ARG = chat_ru.ARG_ID
@@ -47,10 +48,7 @@ def with_models(models: ModelsCfg) -> Config:
 
 
 def confirm(models: ModelsCfg, kind: remote.RemoteKind) -> ModelsCfg:
-    value = remote.consent_value(with_models(models), kind)
-    if kind == "embed":
-        return dataclasses.replace(models, embed_consent=value)
-    return dataclasses.replace(models, rerank_consent=value)
+    return with_consent(with_models(models), kind).models
 
 
 def fill(conn: sqlite3.Connection) -> None:

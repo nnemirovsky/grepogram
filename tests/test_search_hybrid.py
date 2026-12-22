@@ -8,7 +8,7 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from grepogram import cli, db, embed, filters, index, remote, search, units
+from grepogram import cli, db, embed, filters, index, search, units
 from grepogram import rerank as reranking
 from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
 from grepogram.index import EmbeddingSpaceMismatch
@@ -27,7 +27,7 @@ from grepogram.paths import Paths
 from grepogram.remote import RemoteAuthError, RemoteError, RemoteQuotaError
 from grepogram.rerank import FakeReranker
 from grepogram.search import DenseUnavailable, Match
-from tests.fakes import FailingEmbedder, RefusingReranker
+from tests.fakes import FailingEmbedder, RefusingReranker, with_consent
 from tests.fixtures import chat_ru
 
 ARG = chat_ru.ARG_ID
@@ -978,8 +978,7 @@ def _remote_marker(
         return httpx.Response(200, json={"results": rows} if cohere else rows)
 
     models = ModelsCfg(rerank_provider=flavor, rerank_endpoint="http://rerank:8080")
-    consent = remote.fingerprint("rerank", flavor, models.rerank_endpoint, models.rerank)
-    cfg = Config(models=dataclasses.replace(models, rerank_consent=consent))
+    cfg = with_consent(Config(models=models), "rerank")
     return reranking.HttpReranker(cfg, flavor, transport=httpx.MockTransport(answer))
 
 

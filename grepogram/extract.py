@@ -75,7 +75,7 @@ POLL_S = 2.0
 two seconds."""
 POLL_LIMIT_S = 60.0
 """How long one photo is waited for before it is given up."""
-_FILE_STATUSES = frozenset({400, 413, 415, 422})
+_FILE_STATUSES = remote.REFUSED_INPUT | {415}
 """What a submit is answered with when this photo is the problem: invalid, too small or large."""
 _ERROR_CODE = re.compile(r"[A-Za-z]{1,64}")
 
@@ -191,7 +191,9 @@ class AzureReader:
             raise
         location = response.headers.get("Operation-Location", "")
         if "://" not in location:
-            raise self._unexpected(response, "no Operation-Location to poll")
+            raise remote.malformed(
+                self._client, "no Operation-Location to poll", response.status_code
+            )
         return self._poll(location, response, path.name)
 
     def _poll(self, location: str, response: "httpx.Response", name: str) -> str:
@@ -214,7 +216,9 @@ class AzureReader:
                 result = body.get("analyzeResult")
                 content = result.get("content") if isinstance(result, dict) else None
                 if not isinstance(content, str):
-                    raise self._unexpected(response, "a result without content")
+                    raise remote.malformed(
+                        self._client, "a result without content", response.status_code
+                    )
                 return _capped(content)
             if status in ("failed", "canceled", "skipped"):
                 error = body.get("error")
@@ -224,10 +228,9 @@ class AzureReader:
                     f" ({code})" if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
                 )
                 raise ExtractError(f"the service could not read {name}: {status}{named}")
-            raise self._unexpected(response, "an answer without a known status")
-
-    def _unexpected(self, response: "httpx.Response", reason: str) -> remote.RemoteError:
-        return remote.RemoteError(self._client.base_url.host, response.status_code, reason)
+            raise remote.malformed(
+                self._client, "an answer without a known status", response.status_code
+            )
 
 
 def ocr_image(path: Path) -> str:

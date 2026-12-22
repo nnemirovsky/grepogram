@@ -135,7 +135,8 @@ shares no code with this one and ships separately. Cloud-native hosting is out o
   writes: until it passes, a sync leaves its units unembedded for `grepogram embed`, since
   query-side vectors in an unverified space would poison the index and later pass their own
   check. The result is kept in `meta` per settings fingerprint,
-  so a one-shot CLI search does not pay for it every time.
+  so a one-shot CLI search does not pay for it every time. For a remote bulk embedder this was
+  replaced in Task 14: only searches reuse the result, and a failure is not final.
 - **Consent is a fingerprint in `config.toml`**: `sha256(kind | provider | normalized endpoint
   URL | model)`, and for the embedder also what the config keeps from it, truncated, written by `grepogram models remote` under `ConfigLock` and
   recomputed by the loader. The key and auth style are not part of it. Like every token in this
@@ -621,11 +622,49 @@ committed on its own, a failed photo no longer stops documents, and waiting phot
 `MEDIA_DISABLED` rather than pending.
 
 - [x] remote embedder and rerankers get each text cut to 4 characters per `max_seq_length` token
-- [x] a refused input is isolated after a probe; the refused unit stays dirty
+- [x] a refused input is isolated after a probe; the refused unit stays dirty (extended in Task 14)
 - [x] a budgeted pass caps each request by the time left; `embed` waits out per-minute limits
 - [x] a remote bulk embedder passes the parity check before touching stored vectors
 - [x] a pasted key in `*_api_key_env` is never echoed
 - [x] OCR endpoint failures stop photos only
+
+### ➕ Task 14: Second review fixes
+
+- [x] a 5xx, a timeout, a broken connection and an unusable vector are isolated like a refusal
+- [x] a failed unit is remembered on its row (schema step 10: `units.embed_failed`,
+  `units.embed_slow`). Syncs skip it and `embed` retries it last
+- [x] a rate limit is waited out inside the pass, and the 15 minutes count only time without progress
+- [x] the parity of a remote embedder is measured again by every writing pass, a failure is not
+  final, and a sampled text the endpoint will not take is skipped
+
+### ➕ Task 15: Third review fixes
+
+These replace Task 14 where they differ.
+
+- [x] a request starts at one unit and doubles as far as the endpoint's speed allows, so a slow
+  server makes progress on every sync
+- [x] a unit is marked failed for lack of time only when it had half of the budget the run was given
+- [x] an answered probe after failures in a row lets the pass go on, and timeouts are bounded by
+  the time they cost
+- [x] without a budget, a timed out request and probe are followed once by much smaller requests
+
+### ➕ Task 16: Fourth review fixes
+
+These replace Tasks 14 and 15 where they differ.
+
+- [x] without a limit a unit sent alone gets one try, every failure but a refusal counts towards the
+  time bound, an import skips remembered failures, and a long pass logs its progress
+- [x] the request size follows the answered attempt only, and a cut size grows back
+- [x] a budgeted pass samples `PARITY_MIN_SAMPLE` parity texts
+- [x] a dropped connection or an unusable OCR answer may be about the one photo
+
+### ➕ Task 17: A request that kills the server
+
+- [x] a broken-off attempt followed by no connection is `RemoteBroken`, and its units are marked
+  `embed_slow`, so the next pass sends them last
+- [x] while two or more units wait with that mark every request holds one unit, and a marked unit
+  that breaks the server alone is marked failed
+- [x] after a broken-off parity request the sample goes one text per request
 
 ## Post-Completion
 

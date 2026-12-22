@@ -25,6 +25,7 @@ from grepogram.remote import (
     RemoteError,
     RemoteQuotaError,
 )
+from tests.fakes import with_consent
 
 ENDPOINT = "https://api.example.com/openai/v1"
 KEY_ENV = "GREPOGRAM_TEST_KEY"
@@ -86,7 +87,12 @@ def _client(
     auth: remote.AuthStyle = "bearer",
 ) -> httpx.Client:
     return remote.client(
-        endpoint, key_env, auth, transport=httpx.MockTransport(handler), guard=None
+        endpoint,
+        key_env,
+        auth,
+        transport=httpx.MockTransport(handler),
+        guard=lambda: None,
+        setting="api_key_env",
     )
 
 
@@ -536,15 +542,8 @@ def test_the_guard_stops_a_withdrawn_model_of_every_kind(
         ),
         media=MediaCfg(ocr_provider="azure", ocr_endpoint=ENDPOINT, ocr_api_key_env=KEY_ENV),
     )
-    value = remote.consent_value(built, kind)
-    if kind == "ocr":
-        confirmed = replace(built, media=replace(built.media, ocr_consent=value))
-    elif kind == "embed":
-        confirmed = replace(built, models=replace(built.models, embed_consent=value))
-    else:
-        confirmed = replace(built, models=replace(built.models, rerank_consent=value))
     paths = Paths.under(tmp_path / "home")
-    config.save(confirmed, paths)
+    config.save(with_consent(built, kind), paths)
     guard = remote.consent_guard(config.load(paths), kind)
     guard()
 
@@ -597,6 +596,7 @@ def test_a_retry_is_not_sent_after_the_confirmation_is_withdrawn(tmp_path: Path)
         "bearer",
         transport=httpx.MockTransport(handle),
         guard=remote.consent_guard(cfg, "embed"),
+        setting="api_key_env",
     )
     with client, pytest.raises(remote.ConsentWithdrawn):
         remote.post_json(client, "embeddings", {}, budget=BACKGROUND_BUDGET)
@@ -636,5 +636,5 @@ def test_a_client_that_cannot_be_built_quotes_nothing(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(httpx, "Client", refuse)
     with pytest.raises(remote.ModelUnavailable) as caught:
-        remote.client(ENDPOINT, "", "bearer", guard=None)
+        remote.client(ENDPOINT, "", "bearer", guard=lambda: None, setting="api_key_env")
     assert "MARKER" not in "".join(traceback.format_exception(caught.value))

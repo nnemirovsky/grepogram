@@ -33,6 +33,7 @@ deterministically and without a model download.
 
 import hashlib
 import importlib
+import json
 import logging
 import math
 import threading
@@ -243,11 +244,17 @@ class OpenAIEmbedder:
             models.embed_send_dimensions,
             models.max_seq_length,
         )
+        identity = json.dumps([self.name, *self.settings])
+        self.failure_key = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        """What a unit this endpoint failed on is remembered under: a change of any setting that
+        could change the answer makes the unit eligible again."""
         self._limit = remote.text_limit(models.max_seq_length)
         self._send_dimensions = models.embed_send_dimensions
+        self.last_took = 0.0
+        """How long the last answered request took, its waits for a retry left out."""
 
     def embed(
-        self, texts: list[str], budget: remote.Budget = remote.BACKGROUND_BUDGET
+        self, texts: list[str], budget: remote.RequestBudget = remote.BACKGROUND_BUDGET
     ) -> list[list[float]]:
         """The vectors of ``texts``; ``budget`` is each request's own."""
         vectors: list[list[float]] = []
@@ -259,12 +266,14 @@ class OpenAIEmbedder:
     def embed_query(self, text: str) -> list[float]:
         return self._request([text], remote.QUERY_BUDGET)[0]
 
-    def _request(self, texts: list[str], budget: remote.Budget) -> list[list[float]]:
+    def _request(self, texts: list[str], budget: remote.RequestBudget) -> list[list[float]]:
         cut = [text[: self._limit] for text in texts]
         payload: dict[str, object] = {"model": self.name, "input": cut}
         if self._send_dimensions:
             payload["dimensions"] = self.dim
-        answer = remote.post_json(self._client, "embeddings", payload, budget=budget)
+        response = remote.request(self._client, "POST", "embeddings", budget=budget, json=payload)
+        self.last_took = response.extensions["took"]
+        answer = remote.decode(self._client, response)
         return self._vectors(answer, len(texts))
 
     def _vectors(self, answer: object, count: int) -> list[list[float]]:

@@ -138,11 +138,12 @@ paths:
   module-level indirection so the suite never needs a Mac.
 - **Remote OCR** (`[media] ocr_provider = "azure"`, `extract.AzureReader`) splits its failures:
   one photo's is `ExtractError`, the endpoint's is `remote.RemoteError`, which ends photos for the
-  run while documents go on (`media._Photos`). A 5xx or a timeout may be about the one photo: the
-  next is tried, and the first is marked failed once that one is read or fails too. Photos that wait
-  (after a stop, or while the provider cannot be used and Vision cannot stand in) are
-  `MEDIA_DISABLED`, which the next run queues again by itself. The poll takes `Operation-Location` only on the endpoint's own origin
-  (`remote.request`), since the key goes with it.
+  run while documents go on (`media._Photos`). A 5xx, a timeout, a broken-off connection or an unusable
+  answer may be about the one photo (not `remote.may_be_input`, which takes a 404 too): the next is
+  tried, and the first is marked failed once that one is read or fails too. Photos that wait (after
+  a stop, or while the provider cannot be used and Vision cannot stand in) are `MEDIA_DISABLED`,
+  which the next run queues again by itself. The poll takes `Operation-Location` only on the
+  endpoint's own origin (`remote.request`), since the key goes with it.
 - Unit reactions are refreshed by a **direct `UPDATE`**, never through the rebuild.
   `units._content_key` is `(kind, topic_id, msg_ids, date_start, date_end, text)` and reactions
   are deliberately not in it — adding them would invalidate, delete, re-insert and re-embed a

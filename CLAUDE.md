@@ -137,7 +137,7 @@ never change the git identity.
   what the config keeps from it (`remote.withheld_from`); only `models remote` writes it. A
   confirmation of more holds for less, never the other way round, so a new setting that makes a
   model receive more goes into the fingerprint and into the summary (`cli._sent_to`) together. Every
-  remote client is built by `remote.client` with `remote.consent_guard`, which reads the config from
+  remote client is built by `remote.open_client` with `remote.consent_guard`, which reads the config from
   disk before each `POST`: that is what stops a running pass on `models local`. Content therefore
   goes by `POST` only. The fingerprint is not proof of a human either: anything that can edit the
   config can write it.

@@ -1932,14 +1932,21 @@ async def _embed_after_sync(
         )
         return dataclasses.replace(report, warnings=warnings)
     pending = db.count_dirty_units(conn)
-    if pending:
-        refused = isinstance(embedder, OpenAIEmbedder) and not budget.expired
-        why = (
-            f"{pending} units are not embedded: the embedding endpoint refused their text"
-            if refused
-            else f"{pending} units are not embedded yet (sync budget expired)"
+    failed = (
+        len(db.failed_unit_ids(conn, embedder.failure_key))
+        if isinstance(embedder, OpenAIEmbedder)
+        else 0
+    )
+    if failed:
+        warnings.append(
+            f"{failed} units are not embedded: the embedding endpoint failed on their text and "
+            f"they are set aside; {index.SET_ASIDE_HINT}"
         )
-        warnings.append(f"{why}; run `grepogram embed` or sync again")
+    if pending > failed:
+        warnings.append(
+            f"{pending - failed} units are not embedded yet (sync budget expired); "
+            "run `grepogram embed` or sync again"
+        )
     log.info("sync: embedded %d units, %d pending", embedded, pending)
     return dataclasses.replace(report, warnings=warnings)
 

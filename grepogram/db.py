@@ -298,12 +298,22 @@ rest of the code querying columns that are not there. Every version below this o
 belongs to that chain and is refused outright; :func:`migrate` upgrades only from a version this
 build itself wrote."""
 
+_V10: tuple[str, ...] = (
+    # what a remote embedder could not take, kept on the unit so it goes when the unit goes (a
+    # changed text is a new row). `embed_failed` names the settings the endpoint failed on this
+    # unit under; `embed_slow` counts how often a budget ran out on it or a request holding it
+    # took the server down.
+    "ALTER TABLE units ADD COLUMN embed_failed TEXT",
+    "ALTER TABLE units ADD COLUMN embed_slow INTEGER NOT NULL DEFAULT 0",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     BASE_VERSION: _V5,
     6: _V6,
     7: _V7,
     8: _V8,
     9: _V9,
+    10: _V10,
 }
 """The schema, keyed by the version each step brings a database to.
 
@@ -2523,12 +2533,77 @@ def count_dirty_units(conn: sqlite3.Connection) -> int:
     return int(conn.execute("SELECT count(*) FROM units WHERE dirty = 1").fetchone()[0])
 
 
+def fresh_unit_ids(conn: sqlite3.Connection, failure_key: str) -> list[int]:
+    """The units waiting for embedding that no budget ran out on and that did not fail under
+    ``failure_key``, in id order."""
+    rows = conn.execute(
+        "SELECT id FROM units WHERE dirty = 1 AND embed_slow = 0 AND embed_failed IS NOT ? "
+        "ORDER BY id",
+        (failure_key,),
+    )
+    return [int(row[0]) for row in rows]
+
+
+def slow_unit_ids(conn: sqlite3.Connection, failure_key: str) -> list[int]:
+    """The units waiting for embedding with an ``embed_slow`` mark (a budget ran out on them, or
+    their request took the server down), not failed under ``failure_key``: the fewer marks, the
+    earlier."""
+    rows = conn.execute(
+        "SELECT id FROM units WHERE dirty = 1 AND embed_slow > 0 AND embed_failed IS NOT ? "
+        "ORDER BY embed_slow, id",
+        (failure_key,),
+    )
+    return [int(row[0]) for row in rows]
+
+
+def failed_unit_ids(conn: sqlite3.Connection, failure_key: str) -> list[int]:
+    """The units waiting for embedding that the endpoint failed on under ``failure_key``."""
+    rows = conn.execute(
+        "SELECT id FROM units WHERE dirty = 1 AND embed_failed = ? ORDER BY id", (failure_key,)
+    )
+    return [int(row[0]) for row in rows]
+
+
+def set_embed_failed(conn: sqlite3.Connection, ids: Iterable[int], failure_key: str | None) -> None:
+    """Remember that the endpoint failed on these units, or forget it with ``None``."""
+    with transaction(conn):
+        for chunk in _chunks(ids):
+            conn.execute(
+                f"UPDATE units SET embed_failed = ? WHERE id IN ({_marks(chunk)})",
+                [failure_key, *chunk],
+            )
+
+
+def set_embed_slow(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
+    """Count one more time a budget ran out on each of these units."""
+    with transaction(conn):
+        for chunk in _chunks(ids):
+            conn.execute(
+                f"UPDATE units SET embed_slow = embed_slow + 1 WHERE id IN ({_marks(chunk)})",
+                chunk,
+            )
+
+
+def parity_broke_off(conn: sqlite3.Connection) -> bool:
+    """Whether a parity request was broken off before: an ``embed_slow`` mark on an embedded
+    unit, which nothing else leaves, since storing a vector clears it."""
+    found = conn.execute("SELECT 1 FROM units WHERE dirty = 0 AND embed_slow > 0 LIMIT 1")
+    return found.fetchone() is not None
+
+
+def embed_progress(conn: sqlite3.Connection) -> tuple[int, int]:
+    """How many units wait for embedding and how many of those the endpoint failed on."""
+    row = conn.execute("SELECT count(*), count(embed_failed) FROM units WHERE dirty = 1").fetchone()
+    return int(row[0]), int(row[1])
+
+
 def set_embedded(conn: sqlite3.Connection, ids: Iterable[int], model: str) -> None:
     """Record that these units were embedded with ``model`` and clear their flag."""
     with transaction(conn):
         for chunk in _chunks(ids):
             conn.execute(
-                f"UPDATE units SET dirty = 0, embedded_model = ? WHERE id IN ({_marks(chunk)})",
+                "UPDATE units SET dirty = 0, embedded_model = ?, embed_failed = NULL, "
+                f"embed_slow = 0 WHERE id IN ({_marks(chunk)})",
                 [model, *chunk],
             )
 
@@ -2574,7 +2649,9 @@ def drop_query_parity(conn: sqlite3.Connection) -> None:
 def reset_embedded(conn: sqlite3.Connection) -> None:
     """Flag every unit for re-embedding and forget which model embedded it."""
     with transaction(conn):
-        conn.execute("UPDATE units SET dirty = 1, embedded_model = NULL")
+        conn.execute(
+            "UPDATE units SET dirty = 1, embedded_model = NULL, embed_failed = NULL, embed_slow = 0"
+        )
 
 
 # --- helpers ---------------------------------------------------------------------------------

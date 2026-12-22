@@ -235,8 +235,8 @@ time, and the two never contend for the session file.
 ## Upgrading from v0.2.0
 
 Install the new version over the old one; there is nothing to run by hand. The first command
-that opens `index.db` migrates it in place (schema steps 7 to 9: accounts, captured links and
-forward origins, the discovery clock) and keeps every message, unit, vector and import. The
+that opens `index.db` migrates it in place (schema steps 7 to 10: accounts, captured links and
+forward origins, the discovery clock, what a remote embedder could not take) and keeps every message, unit, vector and import. The
 `session.session` you signed in with becomes the `default` account, and a config without
 `[[accounts]]` means exactly what it meant before. The first `sync` afterwards re-stores, once,
 the messages among each chat's newest `edit_refetch` that carry links or a forward, now with
@@ -253,7 +253,9 @@ version saved also carries a `[research]` section v0.2.0 rejects as an unknown k
 Install the new version over the old one, then restart any running `grepogram-mcp`. A config this
 version has saved cannot be loaded by 0.3.0 or older: it holds new `[models]` and `[media]` keys,
 which those versions refuse as unknown, so every command of theirs fails. To go back, delete those
-keys from `config.toml` first.
+keys from `config.toml` first. The first command also migrates `index.db` in place (schema step
+10), and 0.3.0 refuses the migrated index as newer. Deleting it to go back loses every `import:`
+history, so copy the file first if you may need to.
 
 ## CLI Reference
 
@@ -500,10 +502,10 @@ grepogram embed                    # sends the stored text
 grepogram search "открыть счёт без DNI"
 ```
 
-After that only `grepogram embed` sends anything, and only the units no sync has embedded, unless
-you ask for `--reembed`. Without the `sync_embedder` line every sync sends its new messages to the
-cloud as well. The reranker here is still the local one; a remote reranker would be sent every
-query.
+After that only `grepogram embed` sends anything: the units no sync has embedded and, for the
+parity check, about eight stored ones, unless you ask for `--reembed`. Without the `sync_embedder`
+line every sync sends its new messages to the cloud as well. The reranker here is still the local
+one; a remote reranker would be sent every query.
 
 An index already embedded locally with `BAAI/bge-m3` keeps its vectors. Any OpenAI-compatible host
 of the same model will do, but `embed` has to be the host's name for it, and the local copy is
@@ -547,6 +549,19 @@ dots, `*.ts.net`, a Tailscale address (`100.64.0.0/10`) or an RFC 1918 one. Over
 crosses that network unencrypted unless the network encrypts it, as Tailscale does. The commands
 above open both ports to everyone who can reach the machine. TEI takes an `--api-key`; put the same
 key in an environment variable here and name it in `embed_api_key_env` and `rerank_api_key_env`.
+
+A server with a small physical batch does not take every text. llama.cpp's server reads an embedding
+input in one physical batch (`-ub`, 512 tokens by default in current versions) and answers a longer
+one with an error, in older builds such as `b6000` with a server error. grepogram sends up to four
+characters for every `models.max_seq_length` token, 2,048 by default, which is about 630 tokens of
+Russian or English chat text for `bge-m3`, so texts of more than about 1,650 characters fail there
+and are set aside. Raise the server's `-ub`, or lower `max_seq_length` (at 384 a text is at most
+1,536 characters, under 500 tokens) and run `grepogram embed --reembed`.
+
+Some older llama.cpp builds do not answer such a request at all and abort. grepogram then stops the
+pass and says that the server may have died. After a restart, the next pass sends those texts after
+the others, one per request, and a text that takes the server down again on its own is set aside.
+Lower `embed_batch` or `max_seq_length`, or update the server.
 
 A reranker has about five seconds to score `search.rerank_top` units (40, or the number of results
 asked for when that is larger), which a server without a GPU
@@ -607,7 +622,8 @@ Vectors of two models cannot be compared, so an index embedded with another mode
 only if that is answered. A model you cannot run here has to be sent your queries as well.
 
 When the bulk embedder moves to another host under the same model id, grepogram compares the id and
-the vector width, not the vectors. If search gets worse after such a move, run
+the vector width, and a remote embedder also has to pass [the parity check](#a-faster-local-copy-for-queries)
+on a few stored units. That check uses short units, so if search gets worse after such a move, run
 `grepogram embed --reembed`.
 
 ### Rerankers
@@ -720,13 +736,16 @@ onnx_file = "~/.cache/grepogram/bge-m3-onnx/model_qint8.onnx"
 trusting the local copy, grepogram embeds about eight stored units with it and compares the result
 with their stored vectors. Below a mean cosine of 0.95 dense search turns off, and the warning gives
 the measured value; with `sync_embedder = "query"` a sync then leaves its units for
-`grepogram embed`. The result is kept until the model settings or the ONNX file change, or until
-`--reembed`. The int8 copy above measured 0.986 on synthetic texts. The check uses short units, so
+`grepogram embed`. For a local copy the result is kept until the model settings or the ONNX file
+change, or until `--reembed`. The int8 copy above measured 0.986 on synthetic texts. The check uses short units, so
 it does not notice a host that cuts long texts short.
 
 A remote bulk embedder is checked the same way before it first writes into, or searches, an index
 that already holds vectors, so an endpoint serving other weights under the same name is refused.
-`embed --reembed` and an empty index skip the check.
+What an endpoint serves can change while its URL does not, so every pass that is about to store
+vectors measures again. Searches go on a passing result, and after a failing one they measure again
+at most once a minute. A sampled text the endpoint will not take is skipped, and when too few are
+left the check fails and says so. `embed --reembed` and an empty index skip the check.
 
 ### When a remote model fails
 
@@ -734,11 +753,13 @@ that already holds vectors, so an endpoint serving other weights under the same 
 |---|---|
 | the embedder, during a search | one retry, about five seconds in all (up to ten when the server stalls in the middle of an answer), then a lexical search with a warning |
 | the reranker, during a search | the same limits, counted apart from the embedder's, then the fused order with a warning |
-| the embedder, during `sync` or `embed` | up to three tries and 30 seconds per request, then the pass stops. Every answered request is stored and the next run embeds the rest. `sync` warns; `embed` exits 1 with the counts |
-| the embedder, a per-minute rate limit during `embed` | `embed` waits as long as the endpoint asks (up to 90 seconds at a time, 15 minutes in all) and goes on |
-| the embedder refuses a text (400, 413, 422) | that unit is left out and counted, the pass goes on, and `embed` exits 1. If the endpoint refuses a one-word probe too, the pass stops |
+| the embedder, during `sync` or `embed` | the first request carries one unit, and each next one at most twice as many, up to `models.embed_batch`, as far as the speed of the last one allows. Up to three tries and 30 seconds per request (one try for a unit sent alone by `embed` or an import). A request size that was cut grows back after a run of successes. `embed` and an import log how far they are every 30 seconds. A refused key, a spent quota, a withdrawn confirmation or no connection stops the pass at once. Every answered request is stored and the next run embeds the rest |
+| the embedder, a per-minute rate limit during `embed` | `embed` waits as long as the endpoint asks, up to 90 seconds at a time, and sends the same request again. It gives up after 15 minutes of waiting with nothing done in between |
+| the embedder fails on a request (a 4xx, a 5xx, a timeout, an unusable answer) | grepogram sends a one-word probe. If that fails too, the pass stops. Otherwise the units go one by one, the failing ones are set aside and the pass goes on, probing again after five in a row that fail for another reason than a refusal (400, 413, 422). A pass stops once failures have cost ten minutes with no unit embedded in between. A sync or an import does not send a unit set aside again. `grepogram embed` tries it after all others, and so does any sync or import once the model settings changed. A lower `models.embed_batch` may help a slow server, a lower `models.max_seq_length` texts it cannot take |
+| `embed`, a request of several units and then the probe both time out | once per run, the same units are asked for in much smaller requests, since the server may still be busy with the abandoned one |
+| a sync runs out of time during a request | a unit that was sent alone goes to the back of the queue. One that had half of `search.auto_sync_budget_s` or of the sync's budget to itself, from an endpoint that was answering, is set aside |
 | OCR, one photo | that photo becomes "could not be read" |
-| OCR, a 5xx or a timeout on one photo | the next photo is tried. That photo becomes "could not be read" once the next one is read or fails too; two failures in a row stop photos for the run |
+| OCR, a 5xx, a timeout, a dropped connection or an unusable answer on one photo | the next photo is tried. That photo becomes "could not be read" once the next one is read or fails too; two failures in a row stop photos for the run |
 | OCR, the endpoint itself (key, quota, no connection) | `extract` reads no more photos, which wait for a later run; documents are still read |
 | no confirmation, or the key variable is not set | the model is off, with a warning that says why |
 
