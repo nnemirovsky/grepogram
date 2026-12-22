@@ -501,22 +501,28 @@ a failed operation and a poll timeout are per file.
 **Files:**
 - Create: `grepogram/search_eval.py`
 - Create: `tests/test_search_eval.py`
+- Modify: `grepogram/index.py` (`query_parity`), `grepogram/search.py` (warning prefixes),
+  `CLAUDE.md` (Layout)
 
-- [ ] `python -m grepogram.search_eval run --queries FILE --out REPORT`: reads a private JSONL
+- [x] `python -m grepogram.search_eval run --queries FILE --out REPORT`: reads a private JSONL
   (`{"query", "lang", "relevant": [message links]}`) kept outside the repo, runs the real search
   over the user's index once per variant and writes nDCG@10, MRR@10 and p50/p95 latency per
   variant and per language. Variants: local vs configured reranker; bulk vs query embedder for
   queries (e.g. fp32 torch vs ONNX int8), with the parity score of each query embedder in the
   report, which is what tunes `QUERY_PARITY_MIN`
-- [ ] it uses only the configured reranker and refuses it when unconfirmed, with the
+- [x] it uses only the configured reranker and refuses it when unconfirmed, with the
   `models remote --rerank` hint; to compare providers the user confirms each in turn and runs
   again; `... compare REPORT...` prints the reports side by side
-- [ ] no query or message text logged above DEBUG; no CLI command, no plugin surface
-- [ ] write tests on the fake corpus with `FakeReranker` and `FakeEmbedder`: metrics on a
+- [x] no query or message text logged above DEBUG; no CLI command, no plugin surface
+- [x] write tests on the fake corpus with `FakeReranker` and `FakeEmbedder`: metrics on a
   hand-checked ranking, both variant kinds,
   per-language split, an unknown link reported and not fatal, an unconfirmed reranker refused,
   `compare` output
-- [ ] run tests - must pass before next task
+- [x] run tests - must pass before next task
+
+As built: the variants are every pairing of the embedders and rerankers. An unconfirmed side
+refuses its variants (the others still run). A side that fell back on any query gets no metrics.
+Relevance and the metrics are defined in the module docstring.
 
 ### Task 11: Verify acceptance criteria
 

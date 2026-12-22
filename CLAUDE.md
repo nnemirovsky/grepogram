@@ -201,7 +201,8 @@ lock, budget, the per-account queues, the deletion sweep and the link recapture 
 Snowball, FTS query), `index` (FTS and vec maintenance, KNN), `embed` and `rerank` (protocols,
 fakes, bge models), `extract` (the extractor registry: PDF, DOCX, macOS Vision OCR), `media` (the
 bounded extraction pass), `tdesktop` (Telegram Desktop export parsing),
-`links` (deep links), `leads` (normalizing a Telegram link or mention to a target, and the
+`search_eval` (a developer's eval of rerankers and query embedders over the real index,
+`python -m grepogram.search_eval run|compare`; no CLI command, no plugin surface), `links` (deep links), `leads` (normalizing a Telegram link or mention to a target, and the
 text fallback for rows whose links were never read), `filters` (chat specs, dates,
 `account:` scopes, `resolve_chat` for the one-chat readers), `search` (retrieval, fusion,
 dedup, readers), `research_db` (`research.db`: schema and accessors), `research/` (a package;

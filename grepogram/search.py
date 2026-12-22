@@ -100,6 +100,9 @@ SCORE_SPAN_EPSILON = 1e-6
 
 Below it the candidates are all but tied and the division would turn rounding noise into a full
 ordering; an exact ``hi == lo`` test would let a ``1e-9`` spread do exactly that."""
+DENSE_WARNING = "dense search unavailable: "
+RERANK_WARNING = "reranking unavailable: "
+"""How the warnings of a degraded search start, each followed by the reason."""
 _OPS: tuple[FtsOp, ...] = ("AND", "OR")
 
 EmbedderLoader = Callable[[Config], Embedder]
@@ -606,7 +609,7 @@ def _retrieve(
                 conn, cfg, query, filters, limit, embedder, load_embedder=load_embedder
             )
         except DenseUnavailable as exc:
-            warnings.append(f"dense search unavailable: {exc}")
+            warnings.append(f"{DENSE_WARNING}{exc}")
             effective = "lexical"
     if effective != "dense" and fts_query(query) is None:
         note = f"query {query!r} has no searchable words (letters or digits)"
@@ -695,10 +698,10 @@ def _rerank(
             reranker = (reranking.load_reranker if load_reranker is None else load_reranker)(cfg)
         scores = reranker.score(query, [candidate.unit.text for candidate in candidates])
     except ModelUnavailable as exc:
-        warnings.append(f"reranking unavailable: {exc}")
+        warnings.append(f"{RERANK_WARNING}{exc}")
         return candidates, False
     except RemoteError as exc:
-        warnings.append(f"reranking unavailable: {remote.explain(exc)}")
+        warnings.append(f"{RERANK_WARNING}{remote.explain(exc)}")
         return candidates, False
     if len(scores) != len(candidates):
         # not redundant with the model's own check: any Reranker may answer the wrong number of

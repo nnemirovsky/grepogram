@@ -280,6 +280,20 @@ def check_query_parity(conn: sqlite3.Connection, embedder: Embedder) -> None:
     """
     if not isinstance(embedder, QueryEmbedder):
         return
+    measured = query_parity(conn, embedder)
+    if not measured >= QUERY_PARITY_MIN:
+        raise QueryParityError(
+            f"the local query embedder does not match the stored vectors (mean cosine "
+            f"{measured:.4f}, at least {QUERY_PARITY_MIN} is needed); run `grepogram embed` to "
+            "embed with the bulk model, and check [models] local_backend and onnx_file or set "
+            'query_provider = "same" and sync_embedder = "bulk"'
+        )
+
+
+def query_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float:
+    """The parity value of ``embedder``, passing or not: the one kept in ``meta`` for these
+    settings, else measured now and kept. Raises :class:`EmbeddingSpaceMismatch` for another
+    stored space and :class:`QueryParityError` when there is no vector to compare with."""
     check_embedding_space(conn, embedder)
     stored_model = db.get_meta(conn, db.META_EMBED_MODEL)
     settings = json.dumps([*embedder.settings, stored_model])
@@ -297,15 +311,8 @@ def check_query_parity(conn: sqlite3.Connection, embedder: Embedder) -> None:
         except sqlite3.OperationalError:
             log.warning("the parity result was not saved (the index is busy)")
         log.info("query embedder parity: mean cosine %.4f", measured)
-    else:
-        measured = float(cached)
-    if not measured >= QUERY_PARITY_MIN:
-        raise QueryParityError(
-            f"the local query embedder does not match the stored vectors (mean cosine "
-            f"{measured:.4f}, at least {QUERY_PARITY_MIN} is needed); run `grepogram embed` to "
-            "embed with the bulk model, and check [models] local_backend and onnx_file or set "
-            'query_provider = "same" and sync_embedder = "bulk"'
-        )
+        return measured
+    return float(cached)
 
 
 def _measure_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float | None:
