@@ -613,7 +613,7 @@ claim to catch it. Unmeasured: an x86 CPU, a fine-tune of `bge-m3`, the real ind
   a running pass before its next request
 - [x] ➕ CONTRIBUTING.md: the `onnx` extra, `httpx.MockTransport`, the consent rule for remote
   models, and where the search eval is described (README, under Rerankers)
-- [ ] move this plan to `docs/plans/completed/` (done at the end of the run)
+- [x] move this plan to `docs/plans/completed/`
 
 ### ➕ Task 13: Code review fixes
 
