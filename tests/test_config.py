@@ -645,6 +645,24 @@ def test_an_endpoint_must_be_an_http_url(endpoint: str) -> None:
         config.loads(_remote("models", "rerank", "tei", "", endpoint=endpoint))
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "why"),
+    [
+        ("https://someuser:hunter2@api.example.com/v1", "credentials"),
+        ("https://hunter2@api.example.com/v1", "credentials"),
+        ("http://someuser:hunter2@tei:8080", "credentials"),
+        ("https://api.example.com/v1?key=hunter2", "query string"),
+        ("https://api.example.com/v1?", "query string"),
+        ("https://api.example.com/v1#hunter2", "fragment"),
+    ],
+)
+def test_an_endpoint_holds_nothing_but_the_base_url(endpoint: str, why: str) -> None:
+    with pytest.raises(ConfigError, match=rf"models\.rerank_endpoint: .*{why}") as caught:
+        config.loads(_remote("models", "rerank", "tei", "", endpoint=endpoint))
+    said = f"{caught.value} {caught.value.hint}"
+    assert "hunter2" not in said and "someuser" not in said
+
+
 @pytest.mark.parametrize(("section", "kind", "provider", "extra"), REMOTE_KINDS)
 def test_a_public_host_needs_https_and_a_key(
     section: str, kind: str, provider: str, extra: str

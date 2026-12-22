@@ -24,6 +24,7 @@ dependencies = [
     "snowballstemmer",
     "typer",
     "tomli-w",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]

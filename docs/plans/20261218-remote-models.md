@@ -270,25 +270,31 @@ Validation, in `config.from_dict`:
 **Files:**
 - Modify: `grepogram/remote.py`
 - Modify: `grepogram/log.py`
+- Modify: `grepogram/embed.py` (`ModelUnavailable` moved to `remote.py`, re-exported),
+  `grepogram/config.py` and `tests/test_config.py` (refused endpoint URLs)
 - Modify: `pyproject.toml`, `uv.lock`
 - Create: `tests/test_remote.py`
 
-- [ ] declare `httpx` as a direct dependency; `uv lock`
-- [ ] `remote.client(endpoint, api_key_env, auth, transport=None)`: timeouts, the auth header
+- [x] declare `httpx` as a direct dependency; `uv lock`
+- [x] `remote.client(endpoint, api_key_env, auth, transport=None)`: timeouts, the auth header
   (`Authorization: Bearer`, `api-key`, or `Ocp-Apim-Subscription-Key`), the key read from the
   env var at load; a missing variable raises `ModelUnavailable` naming the variable, never a
   value
-- [ ] `remote.post_json(...)` with the two retry budgets above; `RemoteError(host, status)`,
+- [x] `remote.post_json(...)` with the two retry budgets above; `RemoteError(host, status)`,
   `RemoteAuthError`, `RemoteQuotaError`; nothing from a body in the exception or the log
-- [ ] `remote.fingerprint(kind, provider, endpoint, model)` over the normalized URL (scheme,
+- [x] `remote.fingerprint(kind, provider, endpoint, model)` over the normalized URL (scheme,
   host, port, path; no query string, no trailing slash) and `remote.confirmed(cfg, kind)`
-- [ ] move `httpx` to WARNING in `log.NOISY_LOGGERS`
-- [ ] write tests: headers per auth style, retry then success, retries exhausted, 4xx not
+- [x] move `httpx` to WARNING in `log.NOISY_LOGGERS`
+- [x] write tests: headers per auth style, retry then success, retries exhausted, 4xx not
   retried, 401/403 → `RemoteAuthError`, 429 exhausted → `RemoteQuotaError`, query-time budget
   shorter than background
-- [ ] write tests: fingerprint changes with path, host, model and provider, not with the key
+- [x] write tests: fingerprint changes with path, host, model and provider, not with the key
   or a trailing slash; a body with message-like text stays out of the exception and the log
-- [ ] run tests - must pass before next task
+- [x] ➕ `config.from_dict` refuses a remote endpoint with credentials, a query string or a
+  fragment, without echoing it
+- [x] ➕ redirects are never followed; `remote.request` is the retrying call under `post_json`,
+  for the OCR submit and poll
+- [x] run tests - must pass before next task
 
 ### Task 3: `grepogram models` and its consent gate
 

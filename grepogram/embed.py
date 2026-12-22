@@ -30,6 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from grepogram.models import Config, ModelsCfg
 from grepogram.paths import env_flag
+from grepogram.remote import ModelUnavailable as ModelUnavailable
 from grepogram.stem import stem_token, tokenize
 
 log = logging.getLogger(__name__)
@@ -60,10 +61,6 @@ FAKE_LEXICON: Mapping[str, str] = {
 }
 
 _cpu_warned = False
-
-
-class ModelUnavailable(Exception):
-    """A local model cannot be imported or loaded; dense search degrades to lexical."""
 
 
 @runtime_checkable

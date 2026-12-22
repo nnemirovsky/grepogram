@@ -1,13 +1,39 @@
 """What every model that runs somewhere else shares.
 
-For now that is one question, asked by :mod:`grepogram.config` when it validates an endpoint:
-is the host on this machine or on a network of the user's own. This module imports nothing of
-grepogram's, so the config can import it.
+:mod:`grepogram.config` asks whether an endpoint's host is on this machine or on a network of the
+user's own (:func:`is_private_host`). The remote models share the rest: an HTTP client that
+carries the API key (:func:`client`), one call with retries inside a time budget
+(:func:`request`, :func:`post_json`), errors that name the host and the status and nothing else,
+and the fingerprint a confirmation is bound to (:func:`fingerprint`, :func:`confirmed`).
+
+A request body is message text and a response body may quote it, so neither ever reaches an
+exception or the log, at any level. Redirects are not followed: one would send that text to a
+host the user did not confirm.
+
+This module imports nothing of grepogram's at run time, so the config can import it, and imports
+``httpx`` only when a client is built, so reading the config does not pay for it.
 """
 
+from __future__ import annotations
+
+import hashlib
 import ipaddress
+import json
+import logging
+import os
 import re
+import time
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    import httpx
+
+    from grepogram.models import Config, RemoteAuth
+
+log = logging.getLogger(__name__)
 
 _PRIVATE_NETWORKS = tuple(
     ipaddress.ip_network(network)
@@ -47,3 +73,247 @@ def is_private_host(url: str) -> bool:
             return True
         return bool(_SINGLE_LABEL.fullmatch(host)) and not _NUMERIC_HOST.fullmatch(host)
     return any(address in network for network in _PRIVATE_NETWORKS)
+
+
+type RemoteKind = Literal["embed", "rerank", "ocr"]
+type AuthStyle = RemoteAuth | Literal["subscription-key"]
+"""``subscription-key`` is Azure Document Intelligence's header, which no config key selects."""
+
+OCR_MODEL = "prebuilt-read"
+"""The Document Intelligence model remote OCR runs; part of what its confirmation is bound to."""
+FINGERPRINT_CHARS = 16
+CONNECT_TIMEOUT_S = 5.0
+TIMEOUT_S = 30.0
+BACKOFF_S = 0.5
+"""The wait before the first retry when the server names none; it doubles after that."""
+
+
+class ModelUnavailable(Exception):
+    """A model cannot be imported, loaded or used as configured; callers degrade without it."""
+
+
+class RemoteError(Exception):
+    """A call to a remote model failed. It carries the endpoint's host, the HTTP status when
+    there was one, and a reason written here: never anything from a request or a response."""
+
+    def __init__(self, host: str, status: int | None = None, reason: str = "") -> None:
+        self.host = host
+        self.status = status
+        detail = [] if status is None else [f"HTTP {status}"]
+        if reason:
+            detail.append(reason)
+        super().__init__(f"{host}: {', '.join(detail) or 'request failed'}")
+
+
+class RemoteAuthError(RemoteError):
+    """The endpoint refused the key (401 or 403); every further call would fail the same way."""
+
+
+class RemoteQuotaError(RemoteError):
+    """The endpoint kept answering 429 for as long as the budget allowed."""
+
+
+@dataclass(frozen=True, slots=True)
+class Budget:
+    """How hard :func:`request` tries: at most ``tries`` calls, ``seconds`` for all of them."""
+
+    tries: int
+    seconds: float
+
+
+QUERY_BUDGET = Budget(tries=2, seconds=5.0)
+"""Someone is waiting on a search, which has a fallback: give up fast."""
+BACKGROUND_BUDGET = Budget(tries=3, seconds=30.0)
+"""The embedding pass and OCR."""
+
+
+def client(
+    endpoint: str,
+    api_key_env: str,
+    auth: AuthStyle,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """An HTTP client for ``endpoint``, with the key of the environment variable ``api_key_env``.
+
+    The variable is read here, when the model loads; an empty name means an endpoint that takes
+    no key. Raises :class:`ModelUnavailable`, which names the variable and never its value. A
+    private host is called directly: a proxy from the environment is for the public internet,
+    and would be handed the text of a plain ``http://`` request.
+    """
+    import httpx
+
+    headers: dict[str, str] = {}
+    if api_key_env:
+        key = os.environ.get(api_key_env, "").strip()
+        if not key:
+            raise ModelUnavailable(f"the environment variable {api_key_env} is not set")
+        if not (key.isascii() and key.isprintable()):
+            # httpx would refuse it too, in an error that quotes the whole header
+            raise ModelUnavailable(
+                f"the environment variable {api_key_env} holds characters a header cannot carry"
+            )
+        if auth == "bearer":
+            headers["Authorization"] = f"Bearer {key}"
+        elif auth == "api-key":
+            headers["api-key"] = key
+        else:
+            headers["Ocp-Apim-Subscription-Key"] = key
+    try:
+        return httpx.Client(
+            base_url=endpoint,
+            headers=headers,
+            timeout=httpx.Timeout(TIMEOUT_S, connect=CONNECT_TIMEOUT_S),
+            follow_redirects=False,
+            trust_env=not is_private_host(endpoint),
+            transport=transport,
+        )
+    except Exception as exc:
+        # the message of a bad proxy setting may quote the proxy's credentials
+        raise ModelUnavailable(
+            f"cannot set up an HTTP client for the endpoint ({type(exc).__name__})"
+        ) from None
+
+
+def request(
+    client: httpx.Client,
+    method: str,
+    path: str,
+    *,
+    budget: Budget,
+    json: object = None,
+    content: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """One call to ``path`` under the client's endpoint (``""`` is the endpoint itself).
+
+    A 429, a 5xx and a failure to reach the host are retried within ``budget``, after the
+    ``Retry-After`` the server names; when that wait does not fit what is left, the failure is
+    raised at once. Returns a 2xx response, else raises :class:`RemoteAuthError`,
+    :class:`RemoteQuotaError` or :class:`RemoteError`.
+    """
+    import httpx
+
+    url = str(client.base_url).rstrip("/")
+    if path:
+        url = f"{url}/{path.lstrip('/')}"
+    host = client.base_url.host
+    deadline = time.monotonic() + budget.seconds
+    remaining = budget.seconds
+    attempt = 0
+    while True:
+        attempt += 1
+        wait: float | None = None
+        retryable = True
+        try:
+            response = client.request(
+                method,
+                url,
+                json=json,
+                content=content,
+                headers=headers,
+                timeout=httpx.Timeout(remaining, connect=min(remaining, CONNECT_TIMEOUT_S)),
+            )
+        except httpx.RequestError as exc:
+            error = RemoteError(host, reason=type(exc).__name__)
+            retryable = isinstance(exc, httpx.TransportError)
+        else:
+            status = response.status_code
+            if response.is_success:
+                return response
+            if status in (401, 403):
+                raise RemoteAuthError(host, status, "the key was refused")
+            if status == 429:
+                error = RemoteQuotaError(host, status, "rate or quota limit")
+            elif response.is_redirect:
+                raise RemoteError(host, status, "redirect not followed")
+            else:
+                error = RemoteError(host, status)
+                retryable = status >= 500
+            wait = _retry_after(response.headers.get("Retry-After"))
+        if not retryable or attempt >= budget.tries:
+            raise error
+        if wait is None:
+            wait = BACKOFF_S * 2 ** (attempt - 1)
+        if wait >= deadline - time.monotonic():
+            raise error
+        log.debug("retrying after %s (attempt %d, waiting %.1f s)", error, attempt, wait)
+        time.sleep(wait)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise error
+
+
+def post_json(client: httpx.Client, path: str, payload: object, *, budget: Budget) -> Any:
+    """:func:`request` as a ``POST`` of ``payload``, returning the decoded JSON answer."""
+    response = request(client, "POST", path, budget=budget, json=payload)
+    try:
+        return response.json()
+    except ValueError:
+        # not chained: a decoding error keeps the whole body
+        raise RemoteError(
+            client.base_url.host, response.status_code, "the answer is not JSON"
+        ) from None
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Seconds a ``Retry-After`` header asks for, written as a number or a date."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except ValueError:
+        return None
+    return max(0.0, when.timestamp() - time.time())
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteSettings:
+    """What the config says about one kind of model, the remote one or not."""
+
+    provider: str
+    endpoint: str
+    model: str
+    consent: str
+
+
+def settings(cfg: Config, kind: RemoteKind) -> RemoteSettings:
+    models, media = cfg.models, cfg.media
+    if kind == "embed":
+        return RemoteSettings(
+            models.embed_provider, models.embed_endpoint, models.embed, models.embed_consent
+        )
+    if kind == "rerank":
+        return RemoteSettings(
+            models.rerank_provider, models.rerank_endpoint, models.rerank, models.rerank_consent
+        )
+    return RemoteSettings(media.ocr_provider, media.ocr_endpoint, OCR_MODEL, media.ocr_consent)
+
+
+def fingerprint(kind: RemoteKind, provider: str, endpoint: str, model: str) -> str:
+    """What a confirmation is bound to: the kind, the provider, the endpoint URL and the model."""
+    text = json.dumps([kind, provider, _normalized_url(endpoint), model])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:FINGERPRINT_CHARS]
+
+
+def confirmed(cfg: Config, kind: RemoteKind) -> bool:
+    """Whether the ``kind`` model is remote and confirmed exactly as it is configured now."""
+    current = settings(cfg, kind)
+    if current.provider == "local":
+        return False
+    return current.consent == fingerprint(kind, current.provider, current.endpoint, current.model)
+
+
+def _normalized_url(url: str) -> str:
+    """Scheme, host, port and path: lower-cased where case means nothing, without a default port,
+    a trailing slash, a query string or a fragment."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port is not None and port != {"http": 80, "https": 443}.get(parts.scheme):
+        host = f"{host}:{port}"
+    return f"{parts.scheme}://{host}{parts.path.rstrip('/')}"

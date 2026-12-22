@@ -387,6 +387,17 @@ def _check_endpoint(prefix: str, endpoint: str, api_key_env: str) -> None:
         valid = False
     if not valid:
         raise ConfigError(f"invalid value for {where}: expected an http:// or https:// URL")
+    # neither message quotes the URL, which may hold a secret
+    if "@" in url.netloc:
+        raise ConfigError(
+            f"invalid value for {where}: credentials in the URL are not allowed",
+            f"name the environment variable holding the key in {prefix}_api_key_env",
+        )
+    if "?" in endpoint or "#" in endpoint:
+        raise ConfigError(
+            f"invalid value for {where}: a query string or a fragment is not allowed",
+            "give the base URL only; request paths are appended to it",
+        )
     if is_private_host(endpoint):
         return
     if url.scheme != "https":

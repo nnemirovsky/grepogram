@@ -294,6 +294,7 @@ wheels = [
 name = "grepogram"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "mcp" },
     { name = "snowballstemmer" },
     { name = "sqlite-vec" },
@@ -326,6 +327,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=1.2,<2" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin' and extra == 'media'" },
     { name = "pypdf", marker = "extra == 'media'" },
