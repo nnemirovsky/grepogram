@@ -1,4 +1,9 @@
-# :mag: grepogram — Semantic Search for Your Telegram Chats
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nnemirovsky/grepogram/main/assets/logo-dark.svg">
+  <img alt="grepogram" src="https://raw.githubusercontent.com/nnemirovsky/grepogram/main/assets/logo-light.svg" width="380">
+</picture>
+
+# Semantic Search for Your Telegram Chats
 
 [![ci](https://github.com/nnemirovsky/grepogram/actions/workflows/ci.yml/badge.svg)](https://github.com/nnemirovsky/grepogram/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/nnemirovsky/grepogram)](https://github.com/nnemirovsky/grepogram/releases/latest)

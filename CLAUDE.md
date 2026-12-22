@@ -254,4 +254,10 @@ checked by `tests/test_plugin.py`:
 - never write the icon's file name in any text file (a test scans the top-level files and the
   project's own directories for it).
 
+`assets/` holds the logo: `logo-light.svg` and `logo-dark.svg` (the README header, by absolute URL so
+PyPI renders it too), `app-icon.svg` (the source of the plugin's icon PNG, exported at 1024x1024) and
+`social-preview.png`, which is uploaded by hand in the repository settings. The paper plane is this
+project's own drawing: Telegram's API terms forbid using its official logo. The lettering is Onest
+(SIL OFL), outlined.
+
 Plans live in `docs/plans/`, finished ones in `docs/plans/completed/`.
