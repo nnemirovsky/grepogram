@@ -20,7 +20,7 @@ the fake stack agrees with itself about ``ВНЖ`` and ``residence permit``.
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from grepogram.embed import (
@@ -151,6 +151,22 @@ def load_reranker(cfg: Config) -> Reranker:
     if fake_models_enabled():
         return FakeReranker()
     return BgeReranker(cfg.models.rerank, cfg.models.device, cfg.models.max_seq_length)
+
+
+def reranker_key(cfg: Config) -> Hashable:
+    """Every setting :func:`load_reranker` reads: a model or a failure cached under one value
+    is stale under another."""
+    models = cfg.models
+    return (
+        models.rerank,
+        models.device,
+        models.max_seq_length,
+        models.rerank_provider,
+        models.rerank_endpoint,
+        models.rerank_api_key_env,
+        models.rerank_auth,
+        models.rerank_consent,
+    )
 
 
 def as_scores(raw: Any) -> list[float]:

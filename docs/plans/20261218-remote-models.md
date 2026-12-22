@@ -324,23 +324,23 @@ Validation, in `config.from_dict`:
 ### Task 4: OpenAI-compatible remote embedder
 
 **Files:**
-- Modify: `grepogram/embed.py`
+- Modify: `grepogram/embed.py`, `grepogram/rerank.py` (`reranker_key` for the `AppState` cache)
 - Modify: `grepogram/mcp.py`
 - Modify: `tests/test_embed.py`, `tests/test_mcp.py`
 
-- [ ] `OpenAIEmbedder(cfg, transport=None)`: `name` = `cfg.models.embed`, `dim` =
+- [x] `OpenAIEmbedder(cfg, transport=None)`: `name` = `cfg.models.embed`, `dim` =
   `embed_dim`, `dimensions` sent only with `embed_send_dimensions`, vectors reordered by
   `index` and normalised, wrong width → `RemoteError`
-- [ ] `load_embedder` dispatches on `embed_provider`; unconfirmed → `ModelUnavailable` naming
+- [x] `load_embedder` dispatches on `embed_provider`; unconfirmed → `ModelUnavailable` naming
   `grepogram models remote --embed`
-- [ ] `AppState.load_embedder` / `load_reranker`: cache the model and the failure per
+- [x] `AppState.load_embedder` / `load_reranker`: cache the model and the failure per
   fingerprint of the model settings, reload when it changes; update `MODEL_HINT` and the
   `AppState` docstring, which say a failure lasts until restart
-- [ ] write tests: order, `dimensions` sent or not, width mismatch, unconfirmed → load fails
+- [x] write tests: order, `dimensions` sent or not, width mismatch, unconfirmed → load fails
   with the hint, confirmed → works over the fake transport
-- [ ] write tests: `AppState` reloads after the fingerprint is written and keeps the cached
+- [x] write tests: `AppState` reloads after the fingerprint is written and keeps the cached
   model while the config is unchanged
-- [ ] run tests - must pass before next task
+- [x] run tests - must pass before next task
 
 ### Task 5: Separate bulk and query embedders with a parity check
 

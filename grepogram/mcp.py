@@ -56,7 +56,15 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Hashable,
+    Iterator,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -160,8 +168,9 @@ SYNC_RUNNING = (
     "is — search again when it ends"
 )
 MODEL_HINT = (
-    "install the dense extra (`uv sync --extra dense`) and restart the MCP server, or search "
-    'with mode="lexical"'
+    "for a local model install the dense extra (`uv sync --extra dense`) and restart the MCP "
+    "server; for a remote one see `grepogram models status` and set its API key variable for "
+    'the server; or search with mode="lexical"'
 )
 CHAT_HINT = (
     "pick one of the indexed chats or folders in candidates; sources_add + sync index a new one"
@@ -343,14 +352,43 @@ stdout_to_stderr = StdoutGuard()
 # --- shared state ----------------------------------------------------------------------------
 
 
+class _ModelCache[M]:
+    """One model, or the reason it would not load, kept for the settings it was loaded under.
+
+    A replaced model is only let go of, never closed here: a call in another thread may still
+    be using it.
+    """
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+        self.error: str | None = None
+        self._key: Hashable = None
+        self._model: M | None = None
+
+    def get(self, key: Hashable, load: Callable[[], M]) -> M:
+        if key != self._key:
+            self._key, self._model, self.error = key, None, None
+        if self._model is None:
+            if self.error is not None:
+                raise ModelUnavailable(self.error)
+            try:
+                self._model = load()
+            except ModelUnavailable as exc:
+                self.error = str(exc)
+                log.warning("%s unavailable: %s", self.what, exc)
+                raise
+        return self._model
+
+
 class AppState:
     """What the tools share: paths, config and the database, plus the embedder and the reranker,
-    each loaded on first use and kept.
+    each loaded on first use and kept while its model settings stay as they are.
 
     ``config()`` re-reads ``config.toml`` on every call, so a source added with the CLI (or by
-    hand) while the server runs is picked up by the next tool call. A model that fails to load
-    is not retried: the reason is kept in ``embed_error`` / ``rerank_error`` and repeated in
-    every result's ``warnings`` until the server restarts. Telegram clients are not kept:
+    hand) while the server runs is picked up by the next tool call, a confirmed or withdrawn
+    remote model included. A model that fails to load is not retried under the same settings:
+    the reason is kept in ``embed_error`` / ``rerank_error`` and repeated in every result's
+    ``warnings`` until those settings change or the server restarts. Telegram clients are not kept:
     :meth:`telegram` builds one per block for one account, :meth:`telegrams` one per signed-in
     account, both through ``client_factory`` (:func:`grepogram.tg.make_client` unless a test
     injects a fake). ``sync_lock`` lets one sync
@@ -372,10 +410,8 @@ class AppState:
         self.conn = conn
         self.client_factory = client_factory
         self.sync_lock = asyncio.Lock()
-        self._embedder: Embedder | None = None
-        self._reranker: Reranker | None = None
-        self.embed_error: str | None = None
-        self.rerank_error: str | None = None
+        self._embedder = _ModelCache[Embedder]("embedding model")
+        self._reranker = _ModelCache[Reranker]("reranker model")
         self._models_lock = threading.Lock()
         self._config_lock = threading.Lock()
         self._research: sqlite3.Connection | None = None
@@ -487,36 +523,31 @@ class AppState:
             yield live
 
     def load_embedder(self, cfg: Config) -> Embedder:
-        """The embedding model, loaded once and kept (a :data:`grepogram.search.EmbedderLoader`).
+        """The embedding model for ``cfg`` (a :data:`grepogram.search.EmbedderLoader`), loaded
+        once and kept until a setting the loader reads changes.
 
-        A load that failed is not retried: the same :class:`~grepogram.embed.ModelUnavailable`
-        is raised again from ``embed_error``.
+        A load that failed is not retried until then: the same
+        :class:`~grepogram.embed.ModelUnavailable` is raised again from ``embed_error``.
         """
         with self._models_lock:
-            if self._embedder is None:
-                if self.embed_error is not None:
-                    raise ModelUnavailable(self.embed_error)
-                try:
-                    self._embedder = embed.load_embedder(cfg)
-                except ModelUnavailable as exc:
-                    self.embed_error = str(exc)
-                    log.warning("embedding model unavailable: %s", exc)
-                    raise
-            return self._embedder
+            return self._embedder.get(embed.embedder_key(cfg), lambda: embed.load_embedder(cfg))
 
     def load_reranker(self, cfg: Config) -> Reranker:
-        """The cross-encoder, loaded once and kept; a failure is remembered like the embedder's."""
+        """The cross-encoder for ``cfg``, kept, and its failure too, like the embedder."""
         with self._models_lock:
-            if self._reranker is None:
-                if self.rerank_error is not None:
-                    raise ModelUnavailable(self.rerank_error)
-                try:
-                    self._reranker = reranking.load_reranker(cfg)
-                except ModelUnavailable as exc:
-                    self.rerank_error = str(exc)
-                    log.warning("reranker model unavailable: %s", exc)
-                    raise
-            return self._reranker
+            return self._reranker.get(
+                reranking.reranker_key(cfg), lambda: reranking.load_reranker(cfg)
+            )
+
+    @property
+    def embed_error(self) -> str | None:
+        """Why the embedding model last asked for would not load."""
+        return self._embedder.error
+
+    @property
+    def rerank_error(self) -> str | None:
+        """Why the reranker last asked for would not load."""
+        return self._reranker.error
 
     def embedder(self) -> Embedder | None:
         """The embedding model for a sync, ``None`` (see ``embed_error``) when it cannot load."""

@@ -15,6 +15,10 @@ torch at import time, which is what keeps the MCP server and the CLI usable with
 The load itself goes through :func:`load_cached_first`, which keeps a cached model off the
 network entirely and downloads only when the cache has nothing — see its docstring for why.
 
+:class:`OpenAIEmbedder` is ``embed_provider = "openai"``: any OpenAI-compatible ``/embeddings``
+endpoint, through :mod:`grepogram.remote`. It loads only once ``grepogram models remote`` has
+confirmed it, and loading it touches no network.
+
 :class:`FakeEmbedder` is what ``GREPOGRAM_FAKE_MODELS=1`` selects for tests and CI: a hashed
 bag of stems with a tiny built-in Russian/English lexicon, so texts that share words (or a
 lexicon pair such as ``ВНЖ`` / ``residence permit``) land close and everything else does not,
@@ -25,13 +29,18 @@ import hashlib
 import logging
 import math
 import threading
-from collections.abc import Callable, Mapping
-from typing import Any, Protocol, runtime_checkable
+import weakref
+from collections.abc import Callable, Hashable, Mapping
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from grepogram import remote
 from grepogram.models import Config, ModelsCfg
 from grepogram.paths import env_flag
 from grepogram.remote import ModelUnavailable as ModelUnavailable
 from grepogram.stem import stem_token, tokenize
+
+if TYPE_CHECKING:
+    import httpx
 
 log = logging.getLogger(__name__)
 
@@ -191,14 +200,113 @@ class BgeM3Embedder:
         return self.embed([text])[0]
 
 
+class OpenAIEmbedder:
+    """An OpenAI-compatible ``/embeddings`` endpoint serving the configured model.
+
+    ``name`` is ``models.embed``, the identity of the vector space, and ``dim`` is
+    ``models.embed_dim``, so nothing is asked of the endpoint before there is text to embed.
+    Raises :class:`ModelUnavailable` for an endpoint that is not confirmed as configured now,
+    a missing width or an API key variable that is not set. :meth:`embed` and
+    :meth:`embed_query` raise :class:`~grepogram.remote.RemoteError`. One call is one request:
+    the embedding pass already bounds a call, so a failed request loses no paid sub-batch.
+    """
+
+    def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
+        models = cfg.models
+        if not remote.confirmed(cfg, "embed"):
+            raise ModelUnavailable(
+                "the remote embedding model is not confirmed for this provider, endpoint and "
+                "model; run `grepogram models remote --embed`"
+            )
+        if models.embed_dim < 1:
+            raise ModelUnavailable("a remote embedding model needs models.embed_dim above 0")
+        self.name = models.embed
+        self.dim = models.embed_dim
+        self._send_dimensions = models.embed_send_dimensions
+        self._client = remote.client(
+            models.embed_endpoint, models.embed_api_key_env, models.embed_auth, transport
+        )
+        # closed once nothing holds the embedder, so never under a call still using it
+        weakref.finalize(self, self._client.close)
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return self._request(texts, remote.BACKGROUND_BUDGET)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._request([text], remote.QUERY_BUDGET)[0]
+
+    def _request(self, texts: list[str], budget: remote.Budget) -> list[list[float]]:
+        payload: dict[str, object] = {"model": self.name, "input": texts}
+        if self._send_dimensions:
+            payload["dimensions"] = self.dim
+        answer = remote.post_json(self._client, "embeddings", payload, budget=budget)
+        return self._vectors(answer, len(texts))
+
+    def _vectors(self, answer: object, count: int) -> list[list[float]]:
+        """The normalised vectors of ``answer`` in the order of the texts, by their ``index``."""
+        data = answer.get("data") if isinstance(answer, dict) else None
+        if not isinstance(data, list):
+            raise self._malformed("the answer holds no list of vectors")
+        if len(data) != count:
+            raise self._malformed(f"{len(data)} vectors for {count} texts")
+        rows: dict[int, list[float]] = {}
+        for item in data:
+            index = item.get("index") if isinstance(item, dict) else None
+            if type(index) is not int or not 0 <= index < count or index in rows:
+                raise self._malformed("a vector's index is missing, repeated or out of range")
+            rows[index] = self._vector(item.get("embedding"))
+        return [rows[index] for index in range(count)]
+
+    def _vector(self, raw: object) -> list[float]:
+        if not isinstance(raw, list) or any(type(value) not in (int, float) for value in raw):
+            raise self._malformed("a vector is not a list of numbers")
+        if len(raw) != self.dim:
+            raise self._malformed(f"a vector of width {len(raw)}, expected {self.dim}")
+        try:
+            vector = [float(value) for value in raw]
+        except OverflowError:
+            vector = [math.inf]
+        # the sum of squares is what normalising divides by, so it has to be finite too
+        if not math.isfinite(sum(value * value for value in vector)):
+            raise self._malformed("a vector holds a value that is not finite")
+        return normalize(vector)
+
+    def _malformed(self, reason: str) -> remote.RemoteError:
+        """``reason`` is written here and holds counts only, never anything the server sent."""
+        return remote.RemoteError(self._client.base_url.host, reason=reason)
+
+
 def load_embedder(cfg: Config) -> Embedder:
     """The configured embedder, or the fake when ``GREPOGRAM_FAKE_MODELS`` is set.
 
-    Raises :class:`ModelUnavailable` when the real model cannot be imported or loaded.
+    ``models.embed_provider`` picks the local model or the remote endpoint. Raises
+    :class:`ModelUnavailable` when the model cannot be imported, loaded or used as configured.
     """
     if fake_models_enabled():
         return FakeEmbedder()
+    if cfg.models.embed_provider == "openai":
+        return OpenAIEmbedder(cfg)
     return BgeM3Embedder(cfg.models.embed, cfg.models.device, cfg.models.max_seq_length)
+
+
+def embedder_key(cfg: Config) -> Hashable:
+    """Every setting :func:`load_embedder` reads: a model or a failure cached under one value
+    is stale under another."""
+    models = cfg.models
+    return (
+        models.embed,
+        models.device,
+        models.max_seq_length,
+        models.embed_provider,
+        models.embed_endpoint,
+        models.embed_api_key_env,
+        models.embed_auth,
+        models.embed_dim,
+        models.embed_send_dimensions,
+        models.embed_consent,
+    )
 
 
 def fake_models_enabled() -> bool:

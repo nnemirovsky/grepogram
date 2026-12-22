@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,7 +26,7 @@ from telethon import errors
 from telethon.tl import functions, types
 from telethon.tl.types import messages as tl_messages
 
-from grepogram import config, db, embed, filters, index, research, research_db, units
+from grepogram import config, db, embed, filters, index, remote, research, research_db, units
 from grepogram import mcp as tools
 from grepogram import rerank as reranking
 from grepogram import search as retrieval
@@ -2365,3 +2366,64 @@ async def test_removing_a_source_research_added_leaves_the_chat_joined(
     leaving = (functions.channels.LeaveChannelRequest, functions.messages.DeleteChatUserRequest)
     assert [r for r in researching.requests if isinstance(r, leaving)] == []
     assert FLATS_PEER in researching.members, "the account is still in the chat"
+
+
+# --- models follow the config ----------------------------------------------------------------
+
+
+def test_state_reloads_a_remote_embedder_when_its_settings_change(
+    bind: Callable[..., tools.AppState], paths: Paths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    state = bind()
+    models = replace(
+        CFG.models,
+        embed="text-embedding-test",
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/v1",
+        embed_api_key_env="GREPOGRAM_TEST_KEY",
+        embed_dim=2,
+    )
+    consent = remote.fingerprint(
+        "embed", models.embed_provider, models.embed_endpoint, models.embed
+    )
+
+    def saved(**changes: Any) -> Config:
+        state.save_config(replace(CFG, models=replace(models, **changes)))
+        return state.config()
+
+    with pytest.raises(ModelUnavailable, match="models remote --embed"):
+        state.load_embedder(saved())
+    assert state.embedder() is None
+
+    confirmed = state.load_embedder(saved(embed_consent=consent))
+    assert confirmed.name == "text-embedding-test"
+    assert state.embed_error is None
+    assert state.load_embedder(state.config()) is confirmed
+
+    with pytest.raises(ModelUnavailable, match="models remote --embed"):
+        state.load_embedder(saved())
+    assert state.embed_error is not None
+
+    with pytest.raises(ModelUnavailable, match="GREPOGRAM_UNSET_KEY"):
+        state.load_embedder(saved(embed_consent=consent, embed_api_key_env="GREPOGRAM_UNSET_KEY"))
+    assert state.load_embedder(saved(embed_consent=consent)).name == "text-embedding-test"
+
+
+def test_state_keeps_a_failed_load_until_the_settings_change(
+    state: tools.AppState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads: list[str] = []
+
+    def offline(cfg: Config) -> FakeReranker:
+        loads.append(cfg.models.rerank)
+        raise ModelUnavailable("torch is not installed")
+
+    monkeypatch.setattr(reranking, "load_reranker", offline)
+    cfg = state.config()
+    other = replace(cfg, models=replace(cfg.models, rerank="another"))
+    for current in (cfg, cfg, other, other):
+        with pytest.raises(ModelUnavailable):
+            state.load_reranker(current)
+    assert loads == [cfg.models.rerank, "another"]
