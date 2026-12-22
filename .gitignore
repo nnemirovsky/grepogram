@@ -19,3 +19,6 @@ htmlcov/
 
 # revmux run archive (per-round agent transcripts; local only)
 .revmux/tasks/
+
+# secrets of the deploy recipe
+deploy/.env*

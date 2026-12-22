@@ -1,0 +1,84 @@
+# See README.md next to this file. Values come from deploy/.env (mode 600, git-ignored).
+name: grepogram
+
+x-grepogram: &grepogram
+  image: grepogram:local
+  init: true
+  volumes:
+    - data:/data
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+# Keys for remote models: put the name on the left into the matching *_api_key_env setting.
+x-model-keys: &model-keys
+  GREPOGRAM_EMBED_API_KEY: ${GREPOGRAM_EMBED_API_KEY:-}
+  GREPOGRAM_RERANK_API_KEY: ${GREPOGRAM_RERANK_API_KEY:-}
+  GREPOGRAM_OCR_API_KEY: ${GREPOGRAM_OCR_API_KEY:-}
+
+services:
+  mcp:
+    <<: *grepogram
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        EXTRAS: ${EXTRAS:-media}
+    command:
+      - grepogram-mcp
+      - --http
+      - --host=0.0.0.0
+      - --port=8765
+      - --allowed-host=${PUBLIC_HOST:?set PUBLIC_HOST in deploy/.env}
+    environment:
+      <<: *model-keys
+      GREPOGRAM_MCP_TOKEN: ${GREPOGRAM_MCP_TOKEN:?set GREPOGRAM_MCP_TOKEN in deploy/.env}
+    restart: unless-stopped
+    healthcheck:
+      # a request without the bearer must get 401, so the check needs no secret
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import http.client, sys;
+          c = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5);
+          c.request("GET", "/mcp");
+          sys.exit(c.getresponse().status != 401)
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+  sync:
+    <<: *grepogram
+    pull_policy: never
+    command: [sync-loop]
+    environment:
+      <<: *model-keys
+      SYNC_INTERVAL_S: ${SYNC_INTERVAL_S:-900}
+      SYNC_BUDGET_S: ${SYNC_BUDGET_S:-600}
+    restart: unless-stopped
+
+  cloudflared:
+    # started only with `--profile tunnel`, once the Access app exists
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2026.12.2
+    command: tunnel --no-autoupdate run
+    environment:
+      # read from the environment, so the token is in no process's arguments
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      mcp:
+        condition: service_healthy
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+volumes:
+  data:
