@@ -75,7 +75,7 @@ from grepogram.accounts import (
 )
 from grepogram.config import ConfigError
 from grepogram.dialogs import entity_username
-from grepogram.embed import Embedder
+from grepogram.embed import Embedder, OpenAIEmbedder
 from grepogram.models import (
     DEFAULT_ACCOUNT,
     AccountRow,
@@ -1933,10 +1933,13 @@ async def _embed_after_sync(
         return dataclasses.replace(report, warnings=warnings)
     pending = db.count_dirty_units(conn)
     if pending:
-        warnings.append(
-            f"{pending} units are not embedded yet (sync budget expired); "
-            "run `grepogram embed` or sync again"
+        refused = isinstance(embedder, OpenAIEmbedder) and not budget.expired
+        why = (
+            f"{pending} units are not embedded: the embedding endpoint refused their text"
+            if refused
+            else f"{pending} units are not embedded yet (sync budget expired)"
         )
+        warnings.append(f"{why}; run `grepogram embed` or sync again")
     log.info("sync: embedded %d units, %d pending", embedded, pending)
     return dataclasses.replace(report, warnings=warnings)
 

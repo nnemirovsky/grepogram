@@ -130,7 +130,7 @@ def test_a_missing_key_variable_is_named(
         monkeypatch.delenv(KEY_ENV)
     else:
         monkeypatch.setenv(KEY_ENV, value)
-    with pytest.raises(ModelUnavailable, match=f"{KEY_ENV} is not set"):
+    with pytest.raises(ModelUnavailable, match="named by api_key_env is not set"):
         _client(Server(OK))
 
 
@@ -138,7 +138,7 @@ def test_a_key_a_header_cannot_carry_is_refused_without_quoting_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(KEY_ENV, "first-half\nsecond-half")
-    with pytest.raises(ModelUnavailable, match=KEY_ENV) as caught:
+    with pytest.raises(ModelUnavailable, match="named by api_key_env holds") as caught:
         _client(Server(OK))
     assert "half" not in str(caught.value)
 
@@ -567,3 +567,30 @@ def test_a_retry_is_not_sent_after_the_confirmation_is_withdrawn(tmp_path: Path)
     with client, pytest.raises(remote.ConsentWithdrawn):
         remote.post_json(client, "embeddings", {}, budget=BACKGROUND_BUDGET)
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Mon, 01 Jan 99999999999999999999 00:00:00 GMT",
+        "Mon, 01 Jan 2030 00:00:00 +999999999999999999999999",
+    ],
+)
+def test_an_oversized_retry_after_date_is_no_date(value: str) -> None:
+    assert remote.retry_after(value) is None
+
+
+def test_an_answer_nested_too_deep_is_a_remote_error() -> None:
+    server = Server(httpx.Response(200, content=b"[" * 200_000))
+    with _client(server) as client, pytest.raises(RemoteError, match="not JSON"):
+        remote.post_json(client, "x", {}, budget=BACKGROUND_BUDGET)
+
+
+@pytest.mark.parametrize("key_env", ["sk-SECRET123", "SECRET123abc"])
+def test_a_key_pasted_as_the_variable_name_is_never_echoed(
+    monkeypatch: pytest.MonkeyPatch, key_env: str
+) -> None:
+    monkeypatch.delenv(key_env, raising=False)
+    with pytest.raises(ModelUnavailable) as caught:
+        _client(Server(OK), key_env=key_env)
+    assert key_env not in str(caught.value)

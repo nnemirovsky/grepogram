@@ -32,7 +32,7 @@ from grepogram import rerank as reranking
 from grepogram import search as retrieval
 from grepogram import sources as sourcing
 from grepogram import sync as syncing
-from grepogram.embed import FakeEmbedder, ModelUnavailable
+from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
 from grepogram.filters import InvalidDate, UnknownChat
 from grepogram.models import (
     DEFAULT_ACCOUNT,
@@ -2409,7 +2409,7 @@ def test_state_reloads_a_remote_embedder_when_its_settings_change(
         state.load_embedder(saved())
     assert state.embed_error is not None
 
-    with pytest.raises(ModelUnavailable, match="GREPOGRAM_UNSET_KEY"):
+    with pytest.raises(ModelUnavailable, match="models.embed_api_key_env"):
         state.load_embedder(saved(embed_consent=consent, embed_api_key_env="GREPOGRAM_UNSET_KEY"))
     assert state.load_embedder(saved(embed_consent=consent)).name == "text-embedding-test"
 
@@ -2513,3 +2513,31 @@ def test_a_remote_error_that_reaches_a_tool_is_a_result_with_a_hint() -> None:
 
     assert RemoteError in tools.TOOL_ERRORS and RemoteError in tools.AUTO_SYNC_ERRORS
     assert tools.tool_failure("search", error) == {"error": str(error), "hint": error.hint}
+
+
+def test_a_key_pasted_as_the_variable_name_stays_out_of_results_and_the_log(
+    bind: Callable[..., tools.AppState],
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    caplog.set_level("DEBUG")
+    chat_ru.load(conn, synced_at=int(time.time()))
+    conn.execute("UPDATE units SET dirty = 0")
+    state = bind()
+    models = replace(
+        CFG.models,
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/v1",
+        embed_api_key_env="SECRET123abc",
+        embed_dim=FAKE_DIM,
+    )
+    consent = remote.fingerprint(
+        "embed", models.embed_provider, models.embed_endpoint, models.embed
+    )
+    state.save_config(replace(CFG, models=replace(models, embed_consent=consent)))
+
+    assert state.embedder() is None
+    assert state.embed_error is not None and "models.embed_api_key_env" in state.embed_error
+    assert "SECRET123abc" not in state.embed_error + caplog.text

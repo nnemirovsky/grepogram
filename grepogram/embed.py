@@ -36,8 +36,7 @@ import importlib
 import logging
 import math
 import threading
-import weakref
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -59,8 +58,6 @@ NOT_CACHED_ERRORS = frozenset(
 )
 ONNX_DEFAULT_FILE = "onnx/model.onnx"
 ONNX_PROVIDER = "CPUExecutionProvider"
-ONNX_ROOT_PATTERNS = ("*.json", "*.txt", "*.model")
-"""The configs and the tokenizer beside an ONNX file at the repository root."""
 FAKE_NAME = "fake"
 FAKE_DIM = 256
 DEFAULT_MAX_SEQ_LENGTH = ModelsCfg().max_seq_length
@@ -223,44 +220,48 @@ class OpenAIEmbedder:
     a missing width or an API key variable that is not set. :meth:`embed` and
     :meth:`embed_query` raise :class:`~grepogram.remote.RemoteError`. A call is split into requests
     of at most ``models.embed_batch`` texts (:attr:`batch`), which servers cap, each with its own
-    retry budget; one that fails fails the whole call.
+    retry budget; one that fails fails the whole call. A text is cut to
+    :func:`~grepogram.remote.text_limit` characters before it is sent. ``settings`` and
+    ``sample_chars`` are what the check of an index's stored vectors needs
+    (:func:`grepogram.index.check_query_parity`).
     """
 
     def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
         models = cfg.models
-        if not remote.confirmed(cfg, "embed"):
-            raise ModelUnavailable(
-                "the remote embedding model is not confirmed for this provider, endpoint and "
-                "model; run `grepogram models remote --embed`"
-            )
+        self._client = remote.open_client(cfg, "embed", self, transport)
         if models.embed_dim < 1:
             raise ModelUnavailable("a remote embedding model needs models.embed_dim above 0")
         self.name = models.embed
         self.dim = models.embed_dim
         self.batch = models.embed_batch
-        self._send_dimensions = models.embed_send_dimensions
-        self._client = remote.client(
+        self.sample_chars = models.max_seq_length
+        self.settings: tuple[object, ...] = (
+            "bulk",
+            models.embed_provider,
             models.embed_endpoint,
-            models.embed_api_key_env,
-            models.embed_auth,
-            transport,
-            guard=remote.consent_guard(cfg, "embed"),
+            models.embed_dim,
+            models.embed_send_dimensions,
+            models.max_seq_length,
         )
-        # closed once nothing holds the embedder, so never under a call still using it
-        weakref.finalize(self, self._client.close)
+        self._limit = remote.text_limit(models.max_seq_length)
+        self._send_dimensions = models.embed_send_dimensions
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self, texts: list[str], budget: remote.Budget = remote.BACKGROUND_BUDGET
+    ) -> list[list[float]]:
+        """The vectors of ``texts``; ``budget`` is each request's own."""
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch):
             chunk = texts[start : start + self.batch]
-            vectors += self._request(chunk, remote.BACKGROUND_BUDGET)
+            vectors += self._request(chunk, budget)
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
         return self._request([text], remote.QUERY_BUDGET)[0]
 
     def _request(self, texts: list[str], budget: remote.Budget) -> list[list[float]]:
-        payload: dict[str, object] = {"model": self.name, "input": texts}
+        cut = [text[: self._limit] for text in texts]
+        payload: dict[str, object] = {"model": self.name, "input": cut}
         if self._send_dimensions:
             payload["dimensions"] = self.dim
         answer = remote.post_json(self._client, "embeddings", payload, budget=budget)
@@ -269,35 +270,28 @@ class OpenAIEmbedder:
     def _vectors(self, answer: object, count: int) -> list[list[float]]:
         """The normalised vectors of ``answer`` in the order of the texts, by their ``index``."""
         data = answer.get("data") if isinstance(answer, dict) else None
-        if not isinstance(data, list):
-            raise self._malformed("the answer holds no list of vectors")
-        if len(data) != count:
-            raise self._malformed(f"{len(data)} vectors for {count} texts")
-        rows: dict[int, list[float]] = {}
-        for item in data:
-            index = item.get("index") if isinstance(item, dict) else None
-            if type(index) is not int or not 0 <= index < count or index in rows:
-                raise self._malformed("a vector's index is missing, repeated or out of range")
-            rows[index] = self._vector(item.get("embedding"))
-        return [rows[index] for index in range(count)]
+        items = remote.by_index(self._client, data, count, "vector")
+        return [self._vector(item.get("embedding")) for item in items]
 
     def _vector(self, raw: object) -> list[float]:
         if not isinstance(raw, list) or any(type(value) not in (int, float) for value in raw):
-            raise self._malformed("a vector is not a list of numbers")
+            raise remote.malformed(self._client, "a vector is not a list of numbers")
         if len(raw) != self.dim:
-            raise self._malformed(f"a vector of width {len(raw)}, expected {self.dim}")
+            raise remote.malformed(
+                self._client, f"a vector of width {len(raw)}, expected {self.dim}"
+            )
         try:
             vector = [float(value) for value in raw]
         except OverflowError:
             vector = [math.inf]
         # the sum of squares is what normalising divides by, so it has to be finite too
-        if not math.isfinite(sum(value * value for value in vector)):
-            raise self._malformed("a vector holds a value that is not finite")
+        norm = sum(value * value for value in vector)
+        if not math.isfinite(norm):
+            raise remote.malformed(self._client, "a vector holds a value that is not finite")
+        if norm == 0.0:
+            # stored as no vector, it would leave its unit out of the dense index for good
+            raise remote.malformed(self._client, "a vector is all zeros")
         return normalize(vector)
-
-    def _malformed(self, reason: str) -> remote.RemoteError:
-        """``reason`` is written here and holds counts only, never anything the server sent."""
-        return remote.RemoteError(self._client.base_url.host, reason=reason)
 
 
 class OnnxEmbedder:
@@ -453,11 +447,6 @@ def parity_settings(cfg: Config) -> tuple[object, ...]:
     )
 
 
-def query_embedder_key(cfg: Config) -> Hashable:
-    """:func:`embedder_key` for :func:`load_query_embedder` when it is not the bulk embedder."""
-    return parity_settings(cfg)
-
-
 def onnx_location(model_id: str, onnx_file: str, local: bool) -> Path:
     """The ONNX file to load, its tokenizer beside it.
 
@@ -481,9 +470,13 @@ def onnx_location(model_id: str, onnx_file: str, local: bool) -> Path:
                 f"the ONNX backend is not installed ({exc}); install the onnx extra"
             ) from exc
         folder = path.parent.as_posix()
-        patterns = [*ONNX_ROOT_PATTERNS, name, f"{name}_data"] if folder == "." else [f"{folder}/*"]
+        if folder == ".":
+            raise ModelUnavailable(
+                f"models.onnx_file {onnx_file!r} names no folder of the repository; download the "
+                "file and give its absolute path"
+            )
         root = Path(
-            hub.snapshot_download(model_id, local_files_only=local, allow_patterns=patterns)
+            hub.snapshot_download(model_id, local_files_only=local, allow_patterns=[f"{folder}/*"])
         )
     if not (root / name).is_file():
         # a partial snapshot, say the torch weights alone, is worth one try with the network
@@ -507,27 +500,6 @@ def load_embedder(cfg: Config) -> Embedder:
     if cfg.models.embed_provider == "openai":
         return OpenAIEmbedder(cfg)
     return BgeM3Embedder(cfg.models.embed, cfg.models.device, cfg.models.max_seq_length)
-
-
-def embedder_key(cfg: Config) -> Hashable:
-    """Every setting :func:`load_embedder` reads: a model or a failure cached under one value
-    is stale under another."""
-    models = cfg.models
-    return (
-        models.embed,
-        models.device,
-        models.max_seq_length,
-        models.embed_provider,
-        models.embed_endpoint,
-        models.embed_api_key_env,
-        models.embed_auth,
-        models.embed_dim,
-        models.embed_send_dimensions,
-        models.embed_batch,
-        models.embed_consent,
-        models.query_provider,
-        models.sync_embedder,
-    )
 
 
 def fake_models_enabled() -> bool:

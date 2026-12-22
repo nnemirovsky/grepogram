@@ -49,6 +49,7 @@ import logging
 import secrets
 import shlex
 import sqlite3
+import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from enum import StrEnum
@@ -104,7 +105,7 @@ from grepogram.models import (
     SyncReport,
 )
 from grepogram.paths import Paths
-from grepogram.remote import RemoteError, RemoteKind
+from grepogram.remote import RemoteError, RemoteKind, RemoteQuotaError
 from grepogram.search import UnknownMessage
 
 HELP = "Local hybrid search over opt-in Telegram chats, exposed to Claude Code through MCP."
@@ -932,21 +933,62 @@ def embed_cmd(
         try:
             with sync.SyncLock(paths):
                 pending: int | None = None
+                patiently = _QuotaWaits()
                 try:
-                    index.ensure_embedding_space(conn, embedder, reembed=reembed)
+                    patiently(
+                        functools.partial(
+                            index.ensure_embedding_space, conn, embedder, reembed=reembed
+                        )
+                    )
                     pending = db.count_dirty_units(conn)
-                    count = index.embed_dirty_units(conn, embedder)
+                    patiently(functools.partial(index.embed_dirty_units, conn, embedder))
                 except RemoteError as exc:
                     _fail_embedding(conn, exc, pending)
+                remaining = db.count_dirty_units(conn)
         except (sync.SyncInProgress, index.EmbeddingSpaceMismatch) as exc:
             fail(str(exc))
     finally:
         conn.close()
     space = f"({embedder.name}, {embedder.dim}-d)"
+    count = pending - remaining
+    if remaining:
+        fail(
+            f"embedded {count} units, {remaining} remain: the endpoint refused their text",
+            hint="a lower [models] max_seq_length sends less of each; `grepogram embed` tries "
+            "them again",
+        )
     if count:
         typer.echo(f"embedded {count} units {space}")
     else:
         typer.echo(f"dense index is up to date {space}")
+
+
+QUOTA_WAIT_MAX_S = 90.0
+"""The longest ``Retry-After`` `grepogram embed` waits out: a per-minute limit."""
+QUOTA_WAIT_TOTAL_S = 900.0
+"""How long one `grepogram embed` waits for rate limits in all before it gives up."""
+
+
+class _QuotaWaits:
+    """Run an embedding step, waiting out per-minute rate limits and running it again: nobody is
+    waiting on a search, and what was stored stays stored."""
+
+    def __init__(self) -> None:
+        self.left = QUOTA_WAIT_TOTAL_S
+
+    def __call__(self, step: Callable[[], object]) -> None:
+        while True:
+            try:
+                step()
+                return
+            except RemoteQuotaError as exc:
+                asked = exc.retry_after
+                if asked is None or asked > QUOTA_WAIT_MAX_S or asked > self.left:
+                    raise
+                wait = max(asked, 1.0)
+                typer.echo(f"rate limited by {exc.host}; waiting {wait:.0f} s", err=True)
+                time.sleep(wait)
+                self.left -= wait
 
 
 def _fail_embedding(conn: sqlite3.Connection, exc: RemoteError, pending: int | None) -> NoReturn:
@@ -1998,7 +2040,11 @@ def models_local(
 
     try:
         if paths.config_file.exists():
-            config.update(paths, clear)
+            with config.ConfigLock(paths):
+                changed = clear(config.load(paths))
+                # a save drops the file's comments, so nothing to withdraw means nothing written
+                if cleared:
+                    config.save(changed, paths)
     except ConfigError as exc:
         fail(str(exc), hint=exc.hint)
     if not cleared:

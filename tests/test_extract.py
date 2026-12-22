@@ -603,7 +603,7 @@ def test_the_cap_leaves_a_short_text_exactly_as_it_is() -> None:
 
 def test_registry_maps_document(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(extract, "_documents_available", lambda: True)
-    assert extract.registry(Config())["document"] is extract.extract_document
+    assert extract.registry(Config())[0]["document"] is extract.extract_document
 
 
 def test_registry_leaves_the_kinds_with_no_extractor_out() -> None:
@@ -616,7 +616,7 @@ def test_registry_leaves_the_kinds_with_no_extractor_out() -> None:
 
 def test_registry_maps_photo_where_vision_can_run(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(extract, "_ocr_unavailable", lambda: None)
-    assert extract.registry(Config())["photo"] is extract.ocr_image
+    assert extract.registry(Config())[0]["photo"] is extract.ocr_image
 
 
 def test_registry_drops_photo_where_vision_cannot(
@@ -635,15 +635,15 @@ def test_registry_drops_documents_when_the_libraries_are_absent(
 ) -> None:
     monkeypatch.setattr(extract, "_documents_available", lambda: False)
     monkeypatch.setattr(extract, "_ocr_unavailable", lambda: "no Vision here")
-    assert extract.registry(Config()) == {}
+    assert extract.registry(Config())[0] == {}
 
 
 def test_registry_is_derived_on_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """An import-time constant could not answer differently after the environment changes."""
     monkeypatch.setattr(extract, "_documents_available", lambda: True)
-    assert "document" in extract.registry(Config())
+    assert "document" in extract.registry(Config())[0]
     monkeypatch.setattr(extract, "_documents_available", lambda: False)
-    assert "document" not in extract.registry(Config())
+    assert "document" not in extract.registry(Config())[0]
 
 
 def test_documents_are_available_when_either_library_imports(
@@ -905,10 +905,9 @@ def test_registry_reads_photos_with_azure_once_confirmed(
 ) -> None:
     monkeypatch.setenv(AZURE_KEY_ENV, "test-ocr-key")
     monkeypatch.setattr(sys, "platform", platform)
-    problems: list[str] = []
-    built = extract.registry(_azure_cfg(), problems)
+    built, problem = extract.registry(_azure_cfg())
     assert built["photo"].__name__ == "azure_read"
-    assert problems == []
+    assert problem is None
 
 
 @pytest.mark.parametrize("vision", [True, False])
@@ -917,11 +916,9 @@ def test_registry_falls_back_while_azure_cannot_be_used(
 ) -> None:
     monkeypatch.setenv(AZURE_KEY_ENV, "test-ocr-key")
     monkeypatch.setattr(extract, "_ocr_unavailable", lambda: None if vision else "no Vision")
-    problems: list[str] = []
-    built = extract.registry(_azure_cfg(confirmed=False), problems)
+    built, problem = extract.registry(_azure_cfg(confirmed=False))
     assert built.get("photo") is (extract.ocr_image if vision else None)
-    assert "models remote --ocr" in problems[0]
+    assert problem is not None and "models remote --ocr" in problem
     monkeypatch.delenv(AZURE_KEY_ENV)
-    problems.clear()
-    extract.registry(_azure_cfg(), problems)
-    assert AZURE_KEY_ENV in problems[0]
+    _, problem = extract.registry(_azure_cfg())
+    assert problem is not None and "media.ocr_api_key_env" in problem

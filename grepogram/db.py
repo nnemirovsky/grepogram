@@ -1925,15 +1925,7 @@ def message_ids_after(
 # --- media extraction ------------------------------------------------------------------------
 
 
-def _without_kinds(kinds: Collection[str]) -> tuple[str, list[str]]:
-    """The clause that leaves these media kinds out of the queue, and its parameters."""
-    listed = list(kinds)
-    return (f" AND media_kind NOT IN ({_marks(listed)})" if listed else ""), listed
-
-
-def messages_pending_media(
-    conn: sqlite3.Connection, limit: int, chat_id: int, without: Collection[str] = ()
-) -> list[MessageRow]:
+def messages_pending_media(conn: sqlite3.Connection, limit: int, chat_id: int) -> list[MessageRow]:
     """One chat's extraction queue: its rows whose media nothing has looked at yet, oldest first.
 
     Always one chat, never the whole index: a batch is re-fetched through a single
@@ -1943,31 +1935,33 @@ def messages_pending_media(
     inlined rather than bound, because SQLite only uses a partial index when the query's
     ``WHERE`` provably implies the index's own — a parameter proves nothing at prepare time.
     """
-    left_out, params = _without_kinds(without)
     rows = conn.execute(
         f"SELECT * FROM messages WHERE media_state = {MEDIA_PENDING} "
-        f"AND media_kind IS NOT NULL AND chat_id = ?{left_out} ORDER BY id LIMIT ?",
-        (chat_id, *params, limit),
+        "AND media_kind IS NOT NULL AND chat_id = ? ORDER BY id LIMIT ?",
+        (chat_id, limit),
     )
     return [_message_row(row) for row in rows]
 
 
-def chats_with_pending_media(conn: sqlite3.Connection, without: Collection[str] = ()) -> list[int]:
+def chats_with_pending_media(conn: sqlite3.Connection) -> list[int]:
     """``chat_id`` of every chat still holding media the extraction pass has not looked at."""
-    left_out, params = _without_kinds(without)
     rows = conn.execute(
         f"SELECT DISTINCT chat_id FROM messages WHERE media_state = {MEDIA_PENDING} "
-        f"AND media_kind IS NOT NULL{left_out} ORDER BY chat_id",
-        params,
+        "AND media_kind IS NOT NULL ORDER BY chat_id"
     ).fetchall()
     return [int(row["chat_id"]) for row in rows]
 
 
-def count_pending_media(
-    conn: sqlite3.Connection,
-    chat_ids: Sequence[int] | None = None,
-    without: Collection[str] = (),
-) -> int:
+def count_media(conn: sqlite3.Connection, kind: str, states: Sequence[int]) -> int:
+    """How many rows carry media of ``kind`` in one of ``states``."""
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM messages WHERE media_kind = ? AND media_state IN ({_marks(states)})",
+        (kind, *states),
+    ).fetchone()
+    return int(row[0])
+
+
+def count_pending_media(conn: sqlite3.Connection, chat_ids: Sequence[int] | None = None) -> int:
     """How many rows are left in the extraction queue; ``chat_ids`` scopes it to those chats.
 
     The scoped figure is what ``grepogram extract`` reports as ``remaining``, over the chats the
@@ -1984,11 +1978,10 @@ def count_pending_media(
         params = tuple(chat_ids)
     else:
         return 0
-    left_out, kinds = _without_kinds(without)
     row = conn.execute(
         f"SELECT COUNT(*) AS n FROM messages WHERE media_state = {MEDIA_PENDING} "
-        f"AND media_kind IS NOT NULL{scope}{left_out}",
-        (*params, *kinds),
+        f"AND media_kind IS NOT NULL{scope}",
+        params,
     ).fetchone()
     return int(row["n"])
 

@@ -663,8 +663,7 @@ grepogram sync                     # embeds what was read
 without it. Photos macOS Vision has already read are not read again.
 
 While the endpoint is not confirmed or its key is not set, macOS Vision reads the photos where it
-can. Elsewhere they stay pending, with a warning, and a plain `grepogram extract` picks them up
-later.
+can. Elsewhere they wait, with a warning, and a plain `grepogram extract` picks them up later.
 
 ### A faster local copy for queries
 
@@ -714,16 +713,26 @@ the measured value; with `sync_embedder = "query"` a sync then leaves its units 
 `--reembed`. The int8 copy above measured 0.986 on synthetic texts. The check uses short units, so
 it does not notice a host that cuts long texts short.
 
+A remote bulk embedder is checked the same way before it first writes into, or searches, an index
+that already holds vectors, so an endpoint serving other weights under the same name is refused.
+`embed --reembed` and an empty index skip the check.
+
 ### When a remote model fails
 
 | what fails | what happens |
 |---|---|
 | the embedder, during a search | one retry, about five seconds in all, then a lexical search with a warning |
 | the reranker, during a search | the same limits, then the fused order with a warning |
-| the embedder, during `sync` or `embed` | up to three tries and 30 seconds per request, then the pass stops. Finished batches stay and the next run embeds the rest. `sync` warns; `embed` exits 1 with the counts |
+| the embedder, during `sync` or `embed` | up to three tries and 30 seconds per request, then the pass stops. Every answered request is stored and the next run embeds the rest. `sync` warns; `embed` exits 1 with the counts |
+| the embedder, a per-minute rate limit during `embed` | `embed` waits as long as the endpoint asks (up to 90 seconds at a time, 15 minutes in all) and goes on |
+| the embedder refuses a text (400, 413, 422) | that unit is left out and counted, the pass goes on, and `embed` exits 1. If the endpoint refuses a one-word probe too, the pass stops |
 | OCR, one photo | that photo becomes "could not be read" |
-| OCR, the endpoint itself (key, quota, no connection) | `extract` stops before it downloads anything more, and the rest stays pending |
+| OCR, a 5xx or a timeout on one photo | the next photo is tried. That photo becomes "could not be read" once the next one is read or fails too; two failures in a row stop photos for the run |
+| OCR, the endpoint itself (key, quota, no connection) | `extract` reads no more photos, which wait for a later run; documents are still read |
 | no confirmation, or the key variable is not set | the model is off, with a warning that says why |
+
+A remote embedder or reranker gets each text cut to four characters for every token of
+`models.max_seq_length`, about what a local model would read of it.
 
 A remote embedder or reranker is never replaced by the local model on its own. Errors and the log
 name the endpoint's host and the HTTP status, never the text that was sent or the answer.

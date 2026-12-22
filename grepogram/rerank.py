@@ -27,8 +27,7 @@ import logging
 import math
 import threading
 import time
-import weakref
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -180,14 +179,6 @@ class BgeReranker:
 type HttpFlavor = Literal["cohere", "tei"]
 
 
-def _require_confirmed(cfg: Config) -> None:
-    if not remote.confirmed(cfg, "rerank"):
-        raise ModelUnavailable(
-            "the remote reranker is not confirmed for this provider, endpoint and model; "
-            "run `grepogram models remote --rerank`"
-        )
-
-
 class HttpReranker:
     """A remote ``/rerank`` endpoint, Cohere-style or TEI's.
 
@@ -203,22 +194,15 @@ class HttpReranker:
         self, cfg: Config, flavor: HttpFlavor, transport: "httpx.BaseTransport | None" = None
     ) -> None:
         models = cfg.models
-        _require_confirmed(cfg)
+        self._client = remote.open_client(cfg, "rerank", self, transport)
         self.name = models.rerank
         self._flavor: HttpFlavor = flavor
-        self._client = remote.client(
-            models.rerank_endpoint,
-            models.rerank_api_key_env,
-            models.rerank_auth,
-            transport,
-            guard=remote.consent_guard(cfg, "rerank"),
-        )
-        # closed once nothing holds the reranker, so never under a call still using it
-        weakref.finalize(self, self._client.close)
+        self._limit = remote.text_limit(models.max_seq_length)
 
     def score(self, query: str, texts: list[str]) -> list[float]:
         if not texts:
             return []
+        texts = [text[: self._limit] for text in texts]
         if self._flavor == "cohere":
             payload = {
                 "model": self.name,
@@ -235,7 +219,7 @@ class HttpReranker:
             chunk = texts[start : start + TEI_BATCH]
             left = deadline - time.monotonic()
             if left <= 0:
-                raise self._failed("no time left in the query budget")
+                raise remote.malformed(self._client, "no time left in the query budget")
             answer = remote.post_json(
                 self._client,
                 "rerank",
@@ -247,28 +231,17 @@ class HttpReranker:
 
     def _scores(self, results: object, field: str, count: int) -> list[float]:
         """The scores of ``results`` in the order of the texts, by their ``index``."""
-        if not isinstance(results, list):
-            raise self._failed("the answer holds no list of scores")
-        if len(results) != count:
-            raise self._failed(f"{len(results)} scores for {count} texts")
-        scores: dict[int, float] = {}
-        for item in results:
-            index = item.get("index") if isinstance(item, dict) else None
-            if type(index) is not int or not 0 <= index < count or index in scores:
-                raise self._failed("a score's index is missing, repeated or out of range")
-            value = item.get(field)
+        scores: list[float] = []
+        for item in remote.by_index(self._client, results, count, "score"):
+            value: Any = item.get(field)
             try:
                 score = float(value) if type(value) in (int, float) else math.nan
             except OverflowError:
                 score = math.inf
             if not math.isfinite(score):
-                raise self._failed("a score is missing or not a finite number")
-            scores[index] = score
-        return [scores[index] for index in range(count)]
-
-    def _failed(self, reason: str) -> remote.RemoteError:
-        """``reason`` is written here and holds counts only, never anything the server sent."""
-        return remote.RemoteError(self._client.base_url.host, reason=reason)
+                raise remote.malformed(self._client, "a score is missing or not a finite number")
+            scores.append(score)
+        return scores
 
 
 class JevReranker:
@@ -288,7 +261,7 @@ class JevReranker:
 
     def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
         models = cfg.models
-        _require_confirmed(cfg)
+        self._client = remote.open_client(cfg, "rerank", self, transport)
         style = JEV_HOSTS.get(urlsplit(models.rerank_endpoint).hostname or "")
         if style is None:
             raise ModelUnavailable(
@@ -297,18 +270,12 @@ class JevReranker:
             )
         self.name = models.rerank
         self._style = style
-        self._client = remote.client(
-            models.rerank_endpoint,
-            models.rerank_api_key_env,
-            models.rerank_auth,
-            transport,
-            guard=remote.consent_guard(cfg, "rerank"),
-        )
-        weakref.finalize(self, self._client.close)
+        self._limit = remote.text_limit(models.max_seq_length)
 
     def score(self, query: str, texts: list[str]) -> list[float]:
         if not texts:
             return []
+        texts = [text[: self._limit] for text in texts]
         keys = [f"p{index}" for index in range(len(texts))]
         questions = {
             key: {"type": "noul", "instructions": _JEV_QUESTION.format(key=key)} for key in keys
@@ -323,7 +290,9 @@ class JevReranker:
         answer = remote.post_json(self._client, "", payload, budget=remote.QUERY_BUDGET)
         answers = self._answers(answer)
         if answers.keys() != questions.keys():
-            raise self._failed(f"the answers do not match the {len(keys)} questions")
+            raise remote.malformed(
+                self._client, f"the answers do not match the {len(keys)} questions"
+            )
         return [self._probability(answers[key]) for key in keys]
 
     def _fit(self, query: str, texts: list[str], questions: object) -> list[str]:
@@ -331,7 +300,9 @@ class JevReranker:
         fixed = len(query) + len(json.dumps(questions))
         room = int((JEV_WINDOW_TOKENS - JEV_MARGIN_TOKENS) * JEV_CHARS_PER_TOKEN) - fixed
         if room < len(texts):
-            raise self._failed(f"the query and {len(texts)} questions leave no room for the texts")
+            raise remote.malformed(
+                self._client, f"the query and {len(texts)} questions leave no room for the texts"
+            )
         return fit_to_budget(texts, room)
 
     def _answers(self, answer: object) -> dict[str, object]:
@@ -340,19 +311,15 @@ class JevReranker:
             answer = answer.get("result") if answer.get("success") is not False else None
         answers = answer.get("answers") if isinstance(answer, dict) else None
         if not isinstance(answers, dict):
-            raise self._failed("the answer holds no answers")
+            raise remote.malformed(self._client, "the answer holds no answers")
         return answers
 
     def _probability(self, answer: object) -> float:
         value = answer.get("noul") if isinstance(answer, dict) else None
         # NaN fails the range check too
         if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
-            raise self._failed("a probability is missing or not between 0 and 1")
+            raise remote.malformed(self._client, "a probability is missing or not between 0 and 1")
         return float(value)
-
-    def _failed(self, reason: str) -> remote.RemoteError:
-        """``reason`` is written here and holds counts only, never anything the server sent."""
-        return remote.RemoteError(self._client.base_url.host, reason=reason)
 
 
 def fit_to_budget(texts: list[str], budget: int) -> list[str]:
@@ -385,22 +352,6 @@ def load_reranker(cfg: Config) -> Reranker:
     if provider == "jev":
         return JevReranker(cfg)
     return BgeReranker(cfg.models.rerank, cfg.models.device, cfg.models.max_seq_length)
-
-
-def reranker_key(cfg: Config) -> Hashable:
-    """Every setting :func:`load_reranker` reads: a model or a failure cached under one value
-    is stale under another."""
-    models = cfg.models
-    return (
-        models.rerank,
-        models.device,
-        models.max_seq_length,
-        models.rerank_provider,
-        models.rerank_endpoint,
-        models.rerank_api_key_env,
-        models.rerank_auth,
-        models.rerank_consent,
-    )
 
 
 def as_scores(raw: Any) -> list[float]:

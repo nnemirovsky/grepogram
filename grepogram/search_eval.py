@@ -305,9 +305,9 @@ def _load_embedder(
         if not db.has_vectors(conn):
             raise ModelUnavailable(search.NO_VECTORS)
         model = load(cfg)
+        index.check_embedding_space(conn, model)
         if isinstance(model, embed.QueryEmbedder):
             parity = index.query_parity(conn, model)
-        index.check_embedding_space(conn, model)
         index.check_query_parity(conn, model)
     except (ModelUnavailable, index.EmbeddingSpaceMismatch) as exc:
         reason = _shareable(str(exc))

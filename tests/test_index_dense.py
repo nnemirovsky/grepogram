@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -1022,8 +1022,9 @@ def test_slices_split_into_requests_stay_committed_when_one_fails(
     sizes: list[int] = []
     with pytest.raises(RemoteError, match="400"):
         index.embed_dirty_units(conn, _batched_remote(sizes, 3, 2), batch=4)
-    assert sizes == [2, 2, 2, 2]  # one whole slice, then the second request of the next fails
-    assert db.count_dirty_units(conn) == total - 4
+    # a remote slice is one request; the refused one is followed by the probe, refused too
+    assert sizes == [2, 2, 2, 2, 1]
+    assert db.count_dirty_units(conn) == total - 6
 
 
 @pytest.mark.parametrize("batch", [2, 1000])
@@ -1041,8 +1042,8 @@ def test_reembed_probes_with_one_request_of_the_batch_size(
 
 @pytest.mark.parametrize(
     ("batch", "allowed", "kept"),
-    [(4, 1, 0), (2, 2, 2)],
-    ids=["within a slice", "between slices"],
+    [(4, 1, 1), (2, 2, 2)],
+    ids=["after one request", "after two"],
 )
 def test_a_withdrawn_confirmation_stops_the_pass_before_the_next_request(
     conn: sqlite3.Connection,
@@ -1082,3 +1083,181 @@ def test_a_withdrawn_confirmation_stops_the_pass_before_the_next_request(
     assert len(sent) == allowed
     assert len(_vec_rowids(conn)) == kept
     assert db.count_dirty_units(conn) == total - kept
+
+
+# --- a remote bulk embedder ------------------------------------------------------------------
+
+
+def _endpoint(
+    handle: Callable[[httpx.Request], httpx.Response], batch: int = 32, **models: object
+) -> embed.OpenAIEmbedder:
+    cfg = ModelsCfg(
+        embed_provider="openai",
+        embed_endpoint="http://tei:8080/v1",
+        embed_dim=FAKE_DIM,
+        embed_batch=batch,
+    )
+    cfg = dataclasses.replace(cfg, **models)  # type: ignore[arg-type]
+    consent = remote.fingerprint("embed", "openai", cfg.embed_endpoint, cfg.embed)
+    return OpenAIEmbedder(
+        Config(models=dataclasses.replace(cfg, embed_consent=consent)),
+        transport=httpx.MockTransport(handle),
+    )
+
+
+def _inputs(request: httpx.Request) -> list[str]:
+    texts = json.loads(request.content)["input"]
+    assert isinstance(texts, list)
+    return texts
+
+
+def _answer(vectors: list[list[float]]) -> httpx.Response:
+    data = [{"index": i, "embedding": vector} for i, vector in enumerate(vectors)]
+    return httpx.Response(200, json={"data": data})
+
+
+def _like_the_fake(texts: list[str]) -> list[list[float]]:
+    """The vectors the fake would store, a featureless text made non-zero."""
+    return [v if any(v) else [1.0] + v[1:] for v in FakeEmbedder().embed(texts)]
+
+
+class _Refusing:
+    """An endpoint that refuses a request holding a text with ``poison`` in it."""
+
+    def __init__(self, poison: str, status: int = 400) -> None:
+        self.poison = poison
+        self.status = status
+        self.sizes: list[int] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        texts = _inputs(request)
+        self.sizes.append(len(texts))
+        if any(self.poison in text for text in texts):
+            return httpx.Response(self.status)
+        return _answer(_like_the_fake(texts))
+
+
+def _poison(conn: sqlite3.Connection, position: int) -> int:
+    unit_id = sorted(_units(conn))[position]
+    conn.execute("UPDATE units SET text = 'POISON ' || text WHERE id = ?", (unit_id,))
+    return unit_id
+
+
+@pytest.mark.parametrize(("status", "batch"), [(400, 4), (413, 1), (422, 1000)])
+def test_a_refused_unit_is_left_out_and_the_pass_goes_on(
+    conn: sqlite3.Connection,
+    loaded: chat_ru.Loaded,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    batch: int,
+) -> None:
+    total = db.count_dirty_units(conn)
+    bad = _poison(conn, 1)
+    endpoint = _Refusing("POISON", status)
+    assert index.embed_dirty_units(conn, _endpoint(endpoint, batch)) == total - 1
+    assert [unit.id for unit in db.get_dirty_units(conn, total)] == [bad]
+    assert "refused the text of 1 units" in caplog.text
+    # the next run meets it first and still gets past it
+    assert index.embed_dirty_units(conn, _endpoint(endpoint, batch)) == 0
+    assert db.count_dirty_units(conn) == 1
+
+
+def test_an_endpoint_refusing_everything_stops_after_one_probe(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    total = db.count_dirty_units(conn)
+    endpoint = _Refusing("")
+    with pytest.raises(RemoteError, match="400"):
+        index.embed_dirty_units(conn, _endpoint(endpoint, 8))
+    assert endpoint.sizes == [8, 1]
+    assert db.count_dirty_units(conn) == total
+
+
+@pytest.mark.parametrize("left", [5.0, 100.0])
+def test_a_budgeted_pass_caps_each_request_by_the_time_left(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded, left: float
+) -> None:
+    timeouts: list[float] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        return _answer(_like_the_fake(_inputs(request)))
+
+    budget = SyncBudget(left, clock=Clock())
+    index.embed_dirty_units(conn, _endpoint(handle, 4), budget=budget)
+    assert timeouts
+    assert max(timeouts) == pytest.approx(min(left, remote.BACKGROUND_BUDGET.seconds), abs=0.5)
+
+
+def test_a_cancelled_pass_stops_at_the_next_request(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    budget = SyncBudget()
+    sizes: list[int] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sizes.append(len(_inputs(request)))
+        budget.cancel()
+        return _answer(_like_the_fake(_inputs(request)))
+
+    assert index.embed_dirty_units(conn, _endpoint(handle, 2), budget=budget) == 2
+    assert sizes == [2]
+
+
+def test_a_request_the_budget_cut_short_ends_the_pass_quietly(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    clock = Clock()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        clock.now = 100.0
+        raise httpx.ReadTimeout("slow")
+
+    budget = SyncBudget(5.0, clock=clock)
+    assert index.embed_dirty_units(conn, _endpoint(handle, 2), budget=budget) == 0
+
+
+def test_a_remote_embedder_serving_the_stored_model_is_checked_once_and_writes(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    db.set_meta(conn, db.META_EMBED_MODEL, "fake")
+    requests: list[list[str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(_inputs(request))
+        return _answer(_like_the_fake(_inputs(request)))
+
+    for _ in range(2):
+        index.check_query_parity(conn, _endpoint(handle, embed="fake"))
+    assert len(requests) == 1
+
+
+def test_a_remote_embedder_of_another_space_writes_and_answers_nothing(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    conn.execute("UPDATE units SET dirty = 1 WHERE id = (SELECT max(id) FROM units)")
+    vectors = len(_vec_rowids(conn))
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        rows = _like_the_fake(_inputs(request))
+        return _answer([row[1:] + row[:1] for row in rows])
+
+    other = _endpoint(handle, embed="fake")
+    with pytest.raises(index.QueryParityError, match=r"mean cosine -?0\.\d{4}.*--reembed"):
+        index.embed_dirty_units(conn, other)
+    with pytest.raises(index.QueryParityError):
+        index.check_query_parity(conn, other, remote.QUERY_BUDGET)
+    assert (len(_vec_rowids(conn)), db.count_dirty_units(conn)) == (vectors, 1)
+    # a re-embed replaces the space, so it is not held to the old one
+    index.ensure_embedding_space(conn, other, reembed=True)
+
+
+def test_parity_samples_the_shortest_units_of_an_index_of_long_ones(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    query = _query_embedder()
+    query.sample_chars = 1
+    index.check_query_parity(conn, query)
+    (sample,) = _inner(query).batches
+    shortest = min(_units(conn).values(), key=lambda unit: (len(unit.text), unit.id))
+    assert shortest.text in sample

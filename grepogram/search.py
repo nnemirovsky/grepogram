@@ -264,7 +264,7 @@ def dense_units(
             raise DenseUnavailable(str(exc)) from exc
     try:
         index.check_embedding_space(conn, embedder)
-        index.check_query_parity(conn, embedder)
+        index.check_query_parity(conn, embedder, remote.QUERY_BUDGET)
         found = index.knn(
             conn, embedder.embed_query(query), filters, limit, cfg.search.vec_fanout_max
         )

@@ -23,7 +23,6 @@ from grepogram.embed import (
     ModelUnavailable,
     OpenAIEmbedder,
     as_rows,
-    embedder_key,
     fake_models_enabled,
     load_embedder,
     normalize,
@@ -768,7 +767,7 @@ def test_load_embedder_returns_the_confirmed_remote_without_torch(
 @pytest.mark.usefixtures("key")
 def test_load_embedder_without_the_key_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(KEY_ENV)
-    with pytest.raises(ModelUnavailable, match=KEY_ENV):
+    with pytest.raises(ModelUnavailable, match="models.embed_api_key_env"):
         load_embedder(CONFIRMED)
 
 
@@ -777,27 +776,6 @@ def test_load_embedder_without_a_width() -> None:
     cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, embed_dim=0))
     with pytest.raises(ModelUnavailable, match="embed_dim"):
         load_embedder(cfg)
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("embed", "other"),
-        ("device", "cpu"),
-        ("max_seq_length", 1024),
-        ("embed_provider", "local"),
-        ("embed_endpoint", "https://other.example.com/v1"),
-        ("embed_api_key_env", "OTHER_KEY"),
-        ("embed_auth", "api-key"),
-        ("embed_dim", 3),
-        ("embed_send_dimensions", True),
-        ("embed_batch", 8),
-        ("embed_consent", ""),
-    ],
-)
-def test_embedder_key_changes_with_every_setting_the_loader_reads(field: str, value: Any) -> None:
-    changed = replace(CONFIRMED, models=replace(CONFIRMED.models, **{field: value}))
-    assert embedder_key(changed) != embedder_key(CONFIRMED)
 
 
 # --- query and sync embedders -----------------------------------------------------------------
@@ -993,3 +971,27 @@ def test_openai_a_failed_request_fails_the_whole_call() -> None:
     with pytest.raises(RemoteError, match="413"):
         embedder.embed(["a", "b", "c"])
     assert len(requests) == 2
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_cuts_each_text_to_four_characters_a_token() -> None:
+    endpoint = Endpoint()
+    cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, max_seq_length=10))
+    embedder = endpoint.embedder(cfg)
+    embedder.embed(["я" * 500, "short"])
+    embedder.embed_query("q" * 500)
+    sent = [json.loads(r.content)["input"] for r in endpoint.requests]
+    assert sent == [["я" * 40, "short"], ["q" * 40]]
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("vector", [[0, 0], [1e-300, 0]])
+def test_openai_refuses_an_all_zero_vector(vector: list[float]) -> None:
+    with pytest.raises(RemoteError, match="all zeros"):
+        Endpoint({"data": [item(0, vector)]}).embedder().embed(["text"])
+
+
+def test_onnx_asks_for_a_folder_for_a_repository_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.ModuleType("huggingface_hub"))
+    with pytest.raises(ModelUnavailable, match="absolute path"):
+        embed.onnx_location("org/model", "model.onnx", local=True)

@@ -44,9 +44,10 @@ from typing import Protocol
 
 import sqlite_vec
 
-from grepogram import db
+from grepogram import db, remote
 from grepogram.embed import Embedder, OpenAIEmbedder, QueryEmbedder
-from grepogram.models import ChatRow, Filters, MessageRow
+from grepogram.models import ChatRow, Filters, MessageRow, UnitRow
+from grepogram.remote import RemoteError
 from grepogram.stem import stem_text
 from grepogram.units import UnitDelta, extracted_line
 
@@ -71,7 +72,8 @@ class EmbeddingSpaceMismatch(Exception):
 
 
 class QueryParityError(EmbeddingSpaceMismatch):
-    """A local query embedder could not be shown to write into the stored vector space."""
+    """An embedder that is not the one the index was built with, a local query copy or a remote
+    endpoint, could not be shown to write into the stored vector space."""
 
 
 QUERY_PARITY_MIN = 0.95
@@ -97,6 +99,9 @@ class Budget(Protocol):
 
     @property
     def expired(self) -> bool: ...
+
+    @property
+    def remaining(self) -> float | None: ...
 
 
 def message_index_text(msg: MessageRow) -> str:
@@ -280,30 +285,52 @@ def check_embedding_space(conn: sqlite3.Connection, embedder: Embedder) -> None:
         )
 
 
-def check_query_parity(conn: sqlite3.Connection, embedder: Embedder) -> None:
+def check_query_parity(
+    conn: sqlite3.Connection,
+    embedder: Embedder,
+    budget: remote.Budget = remote.BACKGROUND_BUDGET,
+) -> None:
     """Raise :class:`QueryParityError` unless ``embedder`` may be trusted with the stored space.
 
-    A no-op for anything but a :class:`~grepogram.embed.QueryEmbedder`. The model id names the
-    space, but cannot tell another quantization, revision or normalisation apart, so about
+    Checked are a :class:`~grepogram.embed.QueryEmbedder` and, once the index holds vectors, a
+    remote :class:`~grepogram.embed.OpenAIEmbedder`: an endpoint may serve other weights under
+    the same model name. A no-op for anything else. The model id names the space, but cannot tell
+    another quantization, revision, provider or normalisation apart, so about
     :data:`PARITY_SAMPLE` stored units, old and recent, are embedded again through the document
     path (the stored text is exactly what was embedded) and their mean cosine with the stored
     vectors has to reach :data:`QUERY_PARITY_MIN`. The measured value is kept in ``meta`` under
-    the settings it was measured with; an index without vectors gives nothing to compare with,
-    which fails and is not kept.
+    the settings it was measured with; a query embedder facing an index without vectors has
+    nothing to compare with, which fails and is not kept. ``budget`` is each request's, for a
+    remote embedder.
     """
-    if not isinstance(embedder, QueryEmbedder):
+    if isinstance(embedder, OpenAIEmbedder):
+        if not db.has_vectors(conn):
+            return
+    elif not isinstance(embedder, QueryEmbedder):
         return
-    measured = query_parity(conn, embedder)
-    if not measured >= QUERY_PARITY_MIN:
+    measured = query_parity(conn, embedder, budget)
+    if measured >= QUERY_PARITY_MIN:
+        return
+    found = f"(mean cosine {measured:.4f}, at least {QUERY_PARITY_MIN} is needed)"
+    if isinstance(embedder, OpenAIEmbedder):
         raise QueryParityError(
-            f"the local query embedder does not match the stored vectors (mean cosine "
-            f"{measured:.4f}, at least {QUERY_PARITY_MIN} is needed); run `grepogram embed` to "
-            "embed with the bulk model, and check [models] local_backend and onnx_file or set "
-            'query_provider = "same" and sync_embedder = "bulk"'
+            f"the remote embedding endpoint does not match the stored vectors {found}; check "
+            "[models] embed, embed_endpoint and embed_send_dimensions so that it serves the model "
+            "the index was built with, or run `grepogram embed --reembed` to rebuild the index "
+            "with it"
         )
+    raise QueryParityError(
+        f"the local query embedder does not match the stored vectors {found}; run `grepogram "
+        "embed` to embed with the bulk model, and check [models] local_backend and onnx_file or "
+        'set query_provider = "same" and sync_embedder = "bulk"'
+    )
 
 
-def query_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float:
+def query_parity(
+    conn: sqlite3.Connection,
+    embedder: QueryEmbedder | OpenAIEmbedder,
+    budget: remote.Budget = remote.BACKGROUND_BUDGET,
+) -> float:
     """The parity value of ``embedder``, passing or not: the one kept in ``meta`` for these
     settings, else measured now and kept. Raises :class:`EmbeddingSpaceMismatch` for another
     stored space and :class:`QueryParityError` when there is no vector to compare with."""
@@ -313,23 +340,32 @@ def query_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float:
     key = db.META_QUERY_PARITY_PREFIX + hashlib.sha256(settings.encode()).hexdigest()[:16]
     cached = db.get_meta(conn, key)
     if cached is None:
-        measured = _measure_parity(conn, embedder)
+        measured = _measure_parity(conn, embedder, budget)
         if measured is None:
             raise QueryParityError(
-                "the dense index holds no vectors to check the local query embedder against; "
+                "the dense index holds no vectors to check the embedder against; "
                 "run `grepogram embed` first"
+                if isinstance(embedder, QueryEmbedder)
+                else "no stored vector can be compared with the remote embedder; "
+                "run `grepogram embed --reembed`"
             )
         try:
             db.set_meta(conn, key, repr(measured))
         except sqlite3.OperationalError:
             log.warning("the parity result was not saved (the index is busy)")
-        log.info("query embedder parity: mean cosine %.4f", measured)
+        log.info("embedder parity: mean cosine %.4f", measured)
         return measured
     return float(cached)
 
 
-def _measure_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float | None:
-    """The mean cosine over the sample, ``None`` when there is no stored vector to sample."""
+def _measure_parity(
+    conn: sqlite3.Connection, embedder: QueryEmbedder | OpenAIEmbedder, budget: remote.Budget
+) -> float | None:
+    """The mean cosine over the sample, ``None`` when there is no stored vector to sample.
+
+    The sample is units neither side truncates; an index of long units only is sampled from its
+    shortest ones instead.
+    """
     if not db.has_vectors(conn):
         return None
     ids = db.parity_unit_ids(conn, embedder.name, embedder.sample_chars)
@@ -340,7 +376,11 @@ def _measure_parity(conn: sqlite3.Connection, embedder: QueryEmbedder) -> float 
     if not picked:
         return None
     units = db.get_units_by_ids(conn, list(picked))
-    fresh = embedder.embed([unit.text for unit in units])
+    texts = [unit.text for unit in units]
+    if isinstance(embedder, OpenAIEmbedder):
+        fresh = embedder.embed(texts, budget)
+    else:
+        fresh = embedder.embed(texts)
     return sum(
         _cosine(picked[unit.id], vector)
         for unit, vector in zip(units, fresh, strict=True)
@@ -379,14 +419,16 @@ def ensure_embedding_space(
     — vectors from two spaces cannot be compared — unless ``reembed`` is set, which drops the
     vectors, flags every unit dirty and records the new space; ``reembed`` does the same for a
     matching space, which is how a deliberate full re-embed begins and which forgets every
-    parity result. A query embedder writes nothing before :func:`check_query_parity` passes.
+    parity result. A query embedder, and a remote one facing stored vectors, writes nothing
+    before :func:`check_query_parity` passes; a re-embed replaces a remote one's space instead.
 
     A re-embed asks the embedder first and drops nothing unless it answers, so a refused key or a
     dead endpoint (:class:`~grepogram.remote.RemoteError`) leaves the stored vectors alone. The
     probe is as many short texts as the pass puts in one request (``models.embed_batch`` for a
     remote embedder), which an endpoint with a lower limit on inputs refuses too.
     """
-    check_query_parity(conn, embedder)
+    if not (reembed and isinstance(embedder, OpenAIEmbedder)):
+        check_query_parity(conn, embedder)
     try:
         check_embedding_space(conn, embedder)
     except EmbeddingSpaceMismatch:
@@ -421,43 +463,135 @@ def embed_dirty_units(
     with ``embedded_model``. A zero vector (a fake embedder's answer to a text without features)
     is not stored: it has no cosine distance and would hold a KNN slot with a ``NULL`` one; the
     unit still counts as embedded. Stops between slices once ``budget`` expires, leaving the
-    rest flagged for the next run. Raises :class:`EmbeddingSpaceMismatch` when the stored
-    vectors belong to another model, and :class:`~grepogram.remote.RemoteError` when a remote
-    embedder fails: the slices already written stay, and the rest stays flagged.
+    rest flagged for the next run.
+
+    For a remote embedder a slice is at most one request, so every answer is stored as it comes,
+    and a budgeted pass gives each request no more than the time left. A request the endpoint
+    refuses for what is in it (:data:`~grepogram.remote.REFUSED_INPUT`) is taken apart: when a
+    short text of grepogram's own is accepted, the units are sent one by one, and one still
+    refused stays flagged while the pass goes on; when that text is refused too, a setting is
+    wrong and the pass stops.
+
+    Raises :class:`EmbeddingSpaceMismatch` when the stored vectors belong to another model, and
+    :class:`~grepogram.remote.RemoteError` when a remote embedder fails: the slices already
+    written stay, and the rest stays flagged.
     """
     if batch <= 0:
         raise ValueError(f"batch must be positive, got {batch}")
     if isinstance(embedder, QueryEmbedder) and not db.count_dirty_units(conn):
         return 0
     ensure_embedding_space(conn, embedder)
+    if isinstance(embedder, OpenAIEmbedder):
+        batch = min(batch, embedder.batch)
     done = 0
+    refused = 0
     after_id = 0
     while budget is None or not budget.expired:
         units = db.get_dirty_units(conn, batch, after_id)
         if not units:
             break
-        vectors = embedder.embed([unit.text for unit in units])
-        if len(vectors) != len(units):
-            raise RuntimeError(
-                f"embedder {embedder.name} returned {len(vectors)} vectors for {len(units)} texts"
-            )
-        ids = [unit.id for unit in units if unit.id is not None]
-        with db.transaction(conn):
-            conn.executemany(_VEC_DELETE, [(unit_id,) for unit_id in ids])
-            conn.executemany(
-                _VEC_INSERT,
-                [
-                    (unit.id, unit.chat_id, unit.date_start, sqlite_vec.serialize_float32(vector))
-                    for unit, vector in zip(units, vectors, strict=True)
-                    if any(vector)
-                ],
-            )
-            db.set_embedded(conn, ids, embedder.name)
+        after_id = [unit.id for unit in units if unit.id is not None][-1]
+        try:
+            vectors = _request(embedder, [unit.text for unit in units], budget)
+        except RemoteError as exc:
+            if _out_of_time(exc, budget):
+                break
+            if not isinstance(embedder, OpenAIEmbedder) or exc.status not in remote.REFUSED_INPUT:
+                raise
+            stored, left_out = _one_by_one(conn, embedder, units, budget, exc)
+            done += stored
+            refused += left_out
+            continue
+        _store_vectors(conn, embedder.name, units, vectors)
         done += len(units)
-        after_id = ids[-1]
     if done:
         log.info("embedded %d units with %s", done, embedder.name)
+    if refused:
+        log.warning("the endpoint refused the text of %d units; they are not embedded", refused)
     return done
+
+
+def _request(embedder: Embedder, texts: list[str], budget: Budget | None) -> list[list[float]]:
+    """``embedder.embed(texts)``, a remote one's retries and waits kept inside ``budget``."""
+    left = None if budget is None else budget.remaining
+    if left is None or not isinstance(embedder, OpenAIEmbedder):
+        return embedder.embed(texts)
+    usual = remote.BACKGROUND_BUDGET
+    return embedder.embed(texts, remote.Budget(usual.tries, min(usual.seconds, left)))
+
+
+def _out_of_time(exc: RemoteError, budget: Budget | None) -> bool:
+    """Whether a request failed only because ``budget`` ran out on it: no answer came."""
+    if budget is None or isinstance(exc, remote.ConsentWithdrawn):
+        return False
+    return exc.status is None and budget.expired
+
+
+def _one_by_one(
+    conn: sqlite3.Connection,
+    embedder: OpenAIEmbedder,
+    units: Sequence[UnitRow],
+    budget: Budget | None,
+    refusal: RemoteError,
+) -> tuple[int, int]:
+    """Send the units of a refused request one at a time; returns how many were stored and how
+    many the endpoint refused. Raises ``refusal`` when it refuses a short text of grepogram's
+    own as well, which no unit's content explains."""
+    try:
+        _request(embedder, [_PROBE_TEXT], budget)
+    except RemoteError as exc:
+        if exc.status in remote.REFUSED_INPUT:
+            raise refusal from None
+        raise
+    if len(units) == 1:
+        return 0, 1
+    stored = refused = 0
+    for unit in units:
+        if budget is not None and budget.expired:
+            break
+        try:
+            vectors = _request(embedder, [unit.text], budget)
+        except RemoteError as exc:
+            if _out_of_time(exc, budget):
+                break
+            if exc.status not in remote.REFUSED_INPUT:
+                raise
+            refused += 1
+            continue
+        _store_vectors(conn, embedder.name, [unit], vectors)
+        stored += 1
+    if not refused and stored == len(units):
+        log.warning(
+            "the endpoint refused %d texts in one request and took each alone; "
+            "lower [models] embed_batch",
+            len(units),
+        )
+    return stored, refused
+
+
+def _store_vectors(
+    conn: sqlite3.Connection,
+    model: str,
+    units: Sequence[UnitRow],
+    vectors: list[list[float]],
+) -> None:
+    """One transaction: the vectors of ``units`` replace their old ones and clear their flag."""
+    if len(vectors) != len(units):
+        raise RuntimeError(
+            f"embedder {model} returned {len(vectors)} vectors for {len(units)} texts"
+        )
+    ids = [unit.id for unit in units if unit.id is not None]
+    with db.transaction(conn):
+        conn.executemany(_VEC_DELETE, [(unit_id,) for unit_id in ids])
+        conn.executemany(
+            _VEC_INSERT,
+            [
+                (unit.id, unit.chat_id, unit.date_start, sqlite_vec.serialize_float32(vector))
+                for unit, vector in zip(units, vectors, strict=True)
+                if any(vector)
+            ],
+        )
+        db.set_embedded(conn, ids, model)
 
 
 @dataclass(frozen=True, slots=True)

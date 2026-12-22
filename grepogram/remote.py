@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -85,6 +86,10 @@ type RemoteKind = Literal["embed", "rerank", "ocr"]
 type AuthStyle = RemoteAuth | Literal["subscription-key"]
 """``subscription-key`` is Azure Document Intelligence's header, which no config key selects."""
 
+CHARS_PER_TOKEN = 4
+"""What a token is taken to hold when a text is cut for a remote model (:func:`text_limit`)."""
+REFUSED_INPUT = frozenset({400, 413, 422})
+"""What an endpoint answers when what was sent is the problem: invalid or too long."""
 OCR_MODEL = "prebuilt-read"
 """The Document Intelligence model remote OCR runs; part of what its confirmation is bound to."""
 FINGERPRINT_CHARS = 16
@@ -105,13 +110,26 @@ class RemoteError(Exception):
     hint = "check the endpoint (`grepogram models status`) and try again"
     """What the user can do about it."""
 
-    def __init__(self, host: str, status: int | None = None, reason: str = "") -> None:
+    def __init__(
+        self,
+        host: str,
+        status: int | None = None,
+        reason: str = "",
+        *,
+        retry_after: float | None = None,
+    ) -> None:
         self.host = host
         self.status = status
+        self.retry_after = retry_after
+        """The seconds a 429's ``Retry-After`` asked for, when it named any."""
         detail = [] if status is None else [f"HTTP {status}"]
         if reason:
             detail.append(reason)
         super().__init__(f"{host}: {', '.join(detail) or 'request failed'}")
+
+
+class RemoteTimeout(RemoteError):
+    """The endpoint took longer than the call allows; what was sent may be why."""
 
 
 class RemoteAuthError(RemoteError):
@@ -157,6 +175,57 @@ BACKGROUND_BUDGET = Budget(tries=3, seconds=30.0)
 """The embedding pass and OCR."""
 
 
+def text_limit(max_seq_length: int) -> int:
+    """How many characters of one text a remote embedder or reranker gets: enough for what a
+    local model would read of it (``models.max_seq_length`` tokens)."""
+    return max_seq_length * CHARS_PER_TOKEN
+
+
+_NOT_CONFIRMED: dict[RemoteKind, str] = {
+    "embed": "the remote embedding model is not confirmed for this provider, endpoint and model",
+    "rerank": "the remote reranker is not confirmed for this provider, endpoint and model",
+    "ocr": "remote OCR is not confirmed for this provider and endpoint",
+}
+
+
+def open_client(
+    cfg: Config,
+    kind: RemoteKind,
+    owner: object,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """The one way a model gets its HTTP client: consent checked now, asked again before every
+    request (:func:`consent_guard`), and the client closed once nothing holds ``owner``.
+
+    Raises :class:`ModelUnavailable` for a model that is not confirmed as configured now, or
+    whose key variable cannot be used.
+    """
+    if not confirmed(cfg, kind):
+        raise ModelUnavailable(f"{_NOT_CONFIRMED[kind]}; run `grepogram models remote --{kind}`")
+    models, media = cfg.models, cfg.media
+    auth: AuthStyle
+    if kind == "embed":
+        key_env, auth = models.embed_api_key_env, models.embed_auth
+        setting = "models.embed_api_key_env"
+    elif kind == "rerank":
+        key_env, auth = models.rerank_api_key_env, models.rerank_auth
+        setting = "models.rerank_api_key_env"
+    else:
+        key_env, auth = media.ocr_api_key_env, "subscription-key"
+        setting = "media.ocr_api_key_env"
+    built = client(
+        settings(cfg, kind).endpoint,
+        key_env,
+        auth,
+        transport,
+        guard=consent_guard(cfg, kind),
+        setting=setting,
+    )
+    # closed once nothing holds the model, so never under a call still using it
+    weakref.finalize(owner, built.close)
+    return built
+
+
 def client(
     endpoint: str,
     api_key_env: str,
@@ -164,13 +233,16 @@ def client(
     transport: httpx.BaseTransport | None = None,
     *,
     guard: Guard | None,
+    setting: str = "api_key_env",
 ) -> httpx.Client:
     """An HTTP client for ``endpoint``, with the key of the environment variable ``api_key_env``.
 
     The variable is read here, when the model loads; an empty name means an endpoint that takes
-    no key. Raises :class:`ModelUnavailable`, which names the variable and never its value. A
-    private host is called directly: a proxy from the environment is for the public internet,
-    and would be handed the text of a plain ``http://`` request.
+    no key. Raises :class:`ModelUnavailable`, which names ``setting``, the config key holding the
+    variable's name, and never what either holds: a key pasted into the setting by mistake would
+    otherwise reach the log and the agent. A private host is called directly: a proxy from the
+    environment is for the public internet, and would be handed the text of a plain ``http://``
+    request.
 
     ``guard`` runs before every ``POST``, retries included: all content goes by ``POST``, while
     a ``GET`` only asks for the answer to what was already sent.
@@ -181,11 +253,12 @@ def client(
     if api_key_env:
         key = os.environ.get(api_key_env, "").strip()
         if not key:
-            raise ModelUnavailable(f"the environment variable {api_key_env} is not set")
+            raise ModelUnavailable(f"the environment variable named by {setting} is not set")
         if not (key.isascii() and key.isprintable()):
             # httpx would refuse it too, in an error that quotes the whole header
             raise ModelUnavailable(
-                f"the environment variable {api_key_env} holds characters a header cannot carry"
+                f"the environment variable named by {setting} holds characters "
+                "a header cannot carry"
             )
         if auth == "bearer":
             headers["Authorization"] = f"Bearer {key}"
@@ -222,8 +295,6 @@ def request(
     *,
     budget: Budget,
     json: object = None,
-    content: bytes | None = None,
-    headers: dict[str, str] | None = None,
 ) -> httpx.Response:
     """One call to ``path`` under the client's endpoint (``""`` is the endpoint itself). A full
     URL, as an answer may name one to call next, is taken only on the endpoint's own origin: the
@@ -255,27 +326,26 @@ def request(
                 method,
                 url,
                 json=json,
-                content=content,
-                headers=headers,
                 timeout=httpx.Timeout(remaining, connect=min(remaining, CONNECT_TIMEOUT_S)),
             ) as response:
                 if response.is_success:
                     return _whole(response, host, deadline)
         except httpx.RequestError as exc:
-            error = RemoteError(host, reason=type(exc).__name__)
+            slow = isinstance(exc, httpx.ReadTimeout | httpx.WriteTimeout)
+            error = (RemoteTimeout if slow else RemoteError)(host, reason=type(exc).__name__)
             retryable = isinstance(exc, httpx.TransportError)
         else:
             status = response.status_code
             if status in (401, 403):
                 raise RemoteAuthError(host, status, "the key was refused")
+            wait = retry_after(response.headers.get("Retry-After"))
             if status == 429:
-                error = RemoteQuotaError(host, status, "rate or quota limit")
+                error = RemoteQuotaError(host, status, "rate or quota limit", retry_after=wait)
             elif response.is_redirect:
                 raise RemoteError(host, status, "redirect not followed")
             else:
                 error = RemoteError(host, status)
                 retryable = status >= 500
-            wait = retry_after(response.headers.get("Retry-After"))
         if not retryable or attempt >= budget.tries:
             raise error
         if wait is None:
@@ -299,7 +369,7 @@ def _whole(response: httpx.Response, host: str, deadline: float) -> httpx.Respon
     body = bytearray()
     for chunk in response.iter_bytes():
         if body and time.monotonic() >= deadline:
-            raise RemoteError(host, response.status_code, "the answer took too long")
+            raise RemoteTimeout(host, response.status_code, "the answer took too long")
         body += chunk
     # what iter_bytes decoded must not be decoded again
     headers = [(k, v) for k, v in response.headers.multi_items() if k != "content-encoding"]
@@ -315,11 +385,32 @@ def decode(client: httpx.Client, response: httpx.Response) -> Any:
     """The JSON of ``response``; :class:`RemoteError` when it is not JSON."""
     try:
         return response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         # not chained: a decoding error keeps the whole body
         raise RemoteError(
             client.base_url.host, response.status_code, "the answer is not JSON"
         ) from None
+
+
+def malformed(client: httpx.Client, reason: str) -> RemoteError:
+    """The error for an answer of the wrong shape. ``reason`` is written here and holds counts
+    only, never anything the server sent."""
+    return RemoteError(client.base_url.host, reason=reason)
+
+
+def by_index(client: httpx.Client, items: object, count: int, noun: str) -> list[dict[str, Any]]:
+    """The answers of ``items``, one per input, in the order of the inputs by their ``index``."""
+    if not isinstance(items, list):
+        raise malformed(client, f"the answer holds no list of {noun}s")
+    if len(items) != count:
+        raise malformed(client, f"{len(items)} {noun}s for {count} texts")
+    found: dict[int, dict[str, Any]] = {}
+    for item in items:
+        index = item.get("index") if isinstance(item, dict) else None
+        if type(index) is not int or not 0 <= index < count or index in found:
+            raise malformed(client, f"a {noun}'s index is missing, repeated or out of range")
+        found[index] = item
+    return [found[index] for index in range(count)]
 
 
 def _same_origin(base: httpx.URL, url: str) -> str:
@@ -344,10 +435,10 @@ def retry_after(value: str | None) -> float | None:
     if value.isascii() and value.isdigit():
         return float(value)
     try:
-        when = parsedate_to_datetime(value)
-    except ValueError:
+        when = parsedate_to_datetime(value).timestamp()
+    except (ValueError, OverflowError):
         return None
-    return max(0.0, when.timestamp() - time.time())
+    return max(0.0, when - time.time())
 
 
 @dataclass(frozen=True, slots=True)

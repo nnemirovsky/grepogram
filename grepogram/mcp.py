@@ -534,7 +534,7 @@ class AppState:
         :class:`~grepogram.embed.ModelUnavailable` is raised again from ``embed_error``.
         """
         with self._models_lock:
-            return self._embedder.get(embed.embedder_key(cfg), lambda: embed.load_embedder(cfg))
+            return self._embedder.get(cfg.models, lambda: embed.load_embedder(cfg))
 
     def load_query_embedder(self, cfg: Config) -> Embedder:
         """What embeds a query (a :data:`grepogram.search.EmbedderLoader`): :meth:`load_embedder`
@@ -543,15 +543,13 @@ class AppState:
             return self.load_embedder(cfg)
         with self._models_lock:
             return self._query_embedder.get(
-                embed.query_embedder_key(cfg), lambda: embed.load_query_embedder(cfg)
+                embed.parity_settings(cfg), lambda: embed.load_query_embedder(cfg)
             )
 
     def load_reranker(self, cfg: Config) -> Reranker:
         """The cross-encoder for ``cfg``, kept, and its failure too, like the embedder."""
         with self._models_lock:
-            return self._reranker.get(
-                reranking.reranker_key(cfg), lambda: reranking.load_reranker(cfg)
-            )
+            return self._reranker.get(cfg.models, lambda: reranking.load_reranker(cfg))
 
     @property
     def embed_error(self) -> str | None:

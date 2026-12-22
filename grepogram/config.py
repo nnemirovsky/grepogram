@@ -15,6 +15,7 @@ function of what is stored, never of a snapshot taken earlier.
 import dataclasses
 import datetime as dt
 import os
+import re
 import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -393,6 +394,9 @@ def _check_remote(models: ModelsCfg, media: MediaCfg) -> None:
         _check_endpoint("media.ocr", media.ocr_endpoint, media.ocr_api_key_env)
 
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _check_endpoint(prefix: str, endpoint: str, api_key_env: str) -> None:
     """The endpoint of the remote model whose keys start with ``prefix``: an http(s) URL, and
     for a host that is not private (:func:`grepogram.remote.is_private_host`) https and a key."""
@@ -416,6 +420,12 @@ def _check_endpoint(prefix: str, endpoint: str, api_key_env: str) -> None:
         raise ConfigError(
             f"invalid value for {where}: a query string or a fragment is not allowed",
             "give the base URL only; request paths are appended to it",
+        )
+    # neither message quotes the value: a key pasted here would reach the log
+    if api_key_env and not _ENV_NAME.fullmatch(api_key_env):
+        raise ConfigError(
+            f"invalid value for {prefix}_api_key_env: expected the name of an environment variable",
+            "set the variable to the key and give the setting the variable's name",
         )
     if is_private_host(endpoint):
         return

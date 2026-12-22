@@ -614,6 +614,19 @@ claim to catch it. Unmeasured: an x86 CPU, a fine-tune of `bge-m3`, the real ind
   models, and where the search eval is described (README, under Rerankers)
 - [x] move this plan to `docs/plans/completed/` (done at the end of the run)
 
+### ➕ Task 13: Code review fixes
+
+These replace what earlier tasks say where they differ: a remote slice is one request and is
+committed on its own, a failed photo no longer stops documents, and waiting photos are
+`MEDIA_DISABLED` rather than pending.
+
+- [x] remote embedder and rerankers get each text cut to 4 characters per `max_seq_length` token
+- [x] a refused input is isolated after a probe; the refused unit stays dirty
+- [x] a budgeted pass caps each request by the time left; `embed` waits out per-minute limits
+- [x] a remote bulk embedder passes the parity check before touching stored vectors
+- [x] a pasted key in `*_api_key_env` is never echoed
+- [x] OCR endpoint failures stop photos only
+
 ## Post-Completion
 
 *Items requiring manual intervention or external systems - no checkboxes, informational only*

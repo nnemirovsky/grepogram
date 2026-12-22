@@ -6,11 +6,14 @@ import os
 import shlex
 import sys
 import threading
+import time
 from collections.abc import Callable
+from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, get_args
 
+import httpx
 import pytest
 import typer
 from telethon import errors as tg_errors
@@ -3195,3 +3198,108 @@ def test_import_survives_a_failing_endpoint(
         assert db.count_dirty_units(conn) == db.unit_totals(conn)[0] > 0
     finally:
         conn.close()
+
+
+def test_models_local_with_nothing_to_withdraw_leaves_the_file_alone(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home, "# mine\n" + REMOTE_MODELS)
+    before = paths.config_file.read_bytes()
+
+    result = runner.invoke(cli.app, ["models", "local"])
+
+    assert result.exit_code == 0, result.output
+    assert "no confirmation" in result.stdout
+    assert paths.config_file.read_bytes() == before
+
+
+def test_a_key_pasted_as_the_variable_name_stays_out_of_the_cli_and_the_log(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    paths = _remote_home(tmp_home, REMOTE_MODELS.replace('"EMBED_KEY"', '"SECRET123abc"'))
+    cfg = config.load(paths)
+    consent = remote.consent_value(cfg, "embed")
+    config.save(replace(cfg, models=replace(cfg.models, embed_consent=consent)), paths)
+
+    result = runner.invoke(cli.app, ["embed"])
+
+    assert result.exit_code == 1
+    assert "models.embed_api_key_env" in result.stderr
+    logs = "".join(p.read_text() for p in paths.log_dir.rglob("*") if p.is_file())
+    assert "SECRET123abc" not in result.output + result.stderr + logs
+
+
+def _remote_embed_home(
+    tmp_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    handle: Callable[[httpx.Request], httpx.Response],
+) -> Paths:
+    """One dirty unit and a confirmed remote embedder answering through ``handle``."""
+    paths = _remote_home(tmp_home)
+    _seed_unit(paths, "a unit")
+    monkeypatch.setenv("EMBED_KEY", "test-key-value")
+    cfg = config.load(paths)
+    consent = remote.consent_value(cfg, "embed")
+    config.save(replace(cfg, models=replace(cfg.models, embed_consent=consent)), paths)
+    monkeypatch.setattr(
+        embed,
+        "load_embedder",
+        lambda c: embed.OpenAIEmbedder(c, transport=httpx.MockTransport(handle)),
+    )
+    return paths
+
+
+def _vectors(request: httpx.Request) -> httpx.Response:
+    texts = json.loads(request.content)["input"]
+    data = [{"index": i, "embedding": [1.0] * 8} for i in range(len(texts))]
+    return httpx.Response(200, json={"data": data})
+
+
+@pytest.mark.parametrize("reembed", [[], ["--reembed"]])
+def test_embed_waits_out_a_per_minute_rate_limit(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, reembed: list[str]
+) -> None:
+    answers = [httpx.Response(429, headers={"Retry-After": "60"})]
+    _remote_embed_home(tmp_home, monkeypatch, lambda r: answers.pop() if answers else _vectors(r))
+    slept: list[float] = []
+    monkeypatch.setattr(time, "sleep", slept.append)
+
+    result = runner.invoke(cli.app, ["embed", *reembed])
+
+    assert result.exit_code == 0, result.output
+    assert slept == [60]
+    assert "waiting 60 s" in result.stderr
+    assert "embedded 1 units" in result.stdout
+
+
+@pytest.mark.parametrize("asked", ["60", "3600"])
+def test_embed_gives_up_on_a_rate_limit_that_does_not_lift(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch, asked: str
+) -> None:
+    _remote_embed_home(
+        tmp_home,
+        monkeypatch,
+        lambda r: httpx.Response(429, headers={"Retry-After": asked}),
+    )
+    slept: list[float] = []
+    monkeypatch.setattr(time, "sleep", slept.append)
+
+    result = runner.invoke(cli.app, ["embed"])
+
+    assert result.exit_code == 1
+    assert sum(slept) == (cli.QUOTA_WAIT_TOTAL_S if asked == "60" else 0)
+    assert "HTTP 429" in result.stderr
+
+
+def test_embed_fails_when_the_endpoint_refused_a_unit(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        refused = "a unit" in json.loads(request.content)["input"]
+        return httpx.Response(400) if refused else _vectors(request)
+
+    _remote_embed_home(tmp_home, monkeypatch, handle)
+
+    result = runner.invoke(cli.app, ["embed"])
+
+    assert result.exit_code == 1
+    assert "embedded 0 units, 1 remain" in result.stderr

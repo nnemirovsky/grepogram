@@ -625,7 +625,7 @@ def test_load_reranker_refuses_an_unconfirmed_remote(flavor: HttpFlavor) -> None
 @pytest.mark.usefixtures("key")
 def test_load_reranker_without_the_key_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(KEY_ENV)
-    with pytest.raises(ModelUnavailable, match=KEY_ENV):
+    with pytest.raises(ModelUnavailable, match="models.rerank_api_key_env"):
         load_reranker(remote_config("tei"))
 
 
@@ -829,3 +829,20 @@ def test_load_reranker_refuses_an_unconfirmed_jev() -> None:
 def test_load_reranker_refuses_an_unknown_jev_host(endpoint: str) -> None:
     with pytest.raises(ModelUnavailable, match=r"api\.typesafe\.ai"):
         load_reranker(jev_config(endpoint))
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("flavor", ["cohere", "tei"])
+def test_http_rerankers_cut_each_text_to_four_characters_a_token(flavor: HttpFlavor) -> None:
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sent.extend(payload.get("documents") or payload["texts"])
+        rows = [{"index": 0, "relevance_score": 1.0, "score": 1.0}]
+        return httpx.Response(200, json={"results": rows} if flavor == "cohere" else rows)
+
+    cfg = remote_config(flavor)
+    cfg = replace(cfg, models=replace(cfg.models, max_seq_length=10))
+    HttpReranker(cfg, flavor, transport=httpx.MockTransport(handle)).score("q", ["x" * 500])
+    assert sent == ["x" * 40]

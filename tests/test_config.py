@@ -1069,3 +1069,16 @@ def test_the_query_sync_embedder_needs_a_local_query_provider() -> None:
 def test_unknown_embedder_choices_are_refused(key: str) -> None:
     with pytest.raises(config.ConfigError, match=f"models.{key}: expected one of"):
         config.loads(f'[models]\n{key} = "gpu"\n')
+
+
+@pytest.mark.parametrize(("section", "kind"), [("models", "embed"), ("media", "ocr")])
+@pytest.mark.parametrize("endpoint", [PUBLIC, "http://localhost:8080/v1"])
+def test_a_key_in_place_of_the_variable_name_is_refused_without_echoing_it(
+    section: str, kind: str, endpoint: str
+) -> None:
+    provider = "openai" if kind == "embed" else "azure"
+    extra = "embed_dim = 8\n" if kind == "embed" else ""
+    text = _remote(section, kind, provider, extra, endpoint, key="sk-SECRET123")
+    with pytest.raises(ConfigError, match=rf"{section}\.{kind}_api_key_env") as caught:
+        config.loads(text)
+    assert "SECRET123" not in f"{caught.value} {caught.value.hint}"

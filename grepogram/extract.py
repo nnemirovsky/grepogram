@@ -27,7 +27,6 @@ import logging
 import re
 import sys
 import time
-import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -103,17 +102,18 @@ class ExtractError(Exception):
     """
 
 
-def registry(cfg: Config, problems: list[str] | None = None) -> dict[MediaKind, Extractor]:
+def registry(cfg: Config) -> tuple[dict[MediaKind, Extractor], str | None]:
     """The extractors this installation can run as configured, re-derived on every call.
 
     ``photo`` is Azure's for ``[media] ocr_provider = "azure"``; when that cannot be used (not
-    confirmed, no key) the reason is added to ``problems`` and macOS Vision stands in where it
+    confirmed, no key) the reason is returned beside the map and macOS Vision stands in where it
     can run.
 
     Not a module constant: availability depends on what imports here and on the platform, and
     the tests have to be able to build the map again with a different answer to both.
     """
     built: dict[MediaKind, Extractor] = {}
+    problem: str | None = None
     if _documents_available():
         built["document"] = extract_document
     else:
@@ -123,8 +123,7 @@ def registry(cfg: Config, problems: list[str] | None = None) -> dict[MediaKind, 
             built["photo"] = AzureReader(cfg).azure_read
         except remote.ModelUnavailable as exc:
             log.debug("no remote OCR: %s", exc)
-            if problems is not None:
-                problems.append(str(exc))
+            problem = str(exc)
     if "photo" not in built:
         reason = _ocr_unavailable()
         if reason is None:
@@ -132,7 +131,7 @@ def registry(cfg: Config, problems: list[str] | None = None) -> dict[MediaKind, 
         else:
             log.debug("no OCR extractor: %s", reason)
     # "voice" and "video_note" stay unmapped on purpose: whisper.cpp is on the roadmap.
-    return built
+    return built, problem
 
 
 def _documents_available() -> bool:
@@ -168,19 +167,7 @@ class AzureReader:
     """
 
     def __init__(self, cfg: Config, transport: "httpx.BaseTransport | None" = None) -> None:
-        if not remote.confirmed(cfg, "ocr"):
-            raise remote.ModelUnavailable(
-                "remote OCR is not confirmed for this provider and endpoint; "
-                "run `grepogram models remote --ocr`"
-            )
-        self._client = remote.client(
-            cfg.media.ocr_endpoint,
-            cfg.media.ocr_api_key_env,
-            "subscription-key",
-            transport,
-            guard=remote.consent_guard(cfg, "ocr"),
-        )
-        weakref.finalize(self, self._client.close)
+        self._client = remote.open_client(cfg, "ocr", self, transport)
 
     def azure_read(self, path: Path) -> str:
         """Submit the image, poll until it is read, and return its text, capped.

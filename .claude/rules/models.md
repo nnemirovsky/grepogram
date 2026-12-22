@@ -34,19 +34,27 @@ paths:
 - **Loading touches no network.** An unconfirmed endpoint, a missing key variable or a Jev endpoint
   on an unknown host is `ModelUnavailable` at load, and the width comes from `models.embed_dim`.
   `mcp._ModelCache` keeps a failed load until the settings change, so a load that could fail for a
-  passing reason would switch the model off for good. A setting a loader reads goes into its key
-  (`embedder_key`, `parity_settings`, `reranker_key`), or a running server keeps the old model.
+  passing reason would switch the model off for good. The bulk embedder and the reranker are keyed
+  by the whole `cfg.models`; a setting the query embedder reads goes into `parity_settings`, or a
+  running server keeps the old model.
+- A remote model gets its client from `remote.open_client` alone, which checks the confirmation,
+  installs the guard and closes the client with the model. Texts are cut to `remote.text_limit`.
 - A bad provider setting is a `ConfigError` only when `config` can judge it alone. A missing extra
   or an unsupported Jev host is `ModelUnavailable`: a `ConfigError` locks every command out.
 - **A failed call degrades where the code already degrades**, never by calling the local model
   instead. `RemoteError` is caught in `search.dense_units` (lexical), `search._rerank` (fused
   order), `sync._embed_after_sync`, `cli._embed_imported` and `cli.embed_cmd` (the pass stops,
-  committed slices stay) and `media.run` (the pass stops). A new caller of `embed`, `embed_query` or
+  committed slices stay; `embed_cmd` first waits out a per-minute rate limit) and `media.run` (no
+  more photos). A new caller of `embed`, `embed_query` or
   `score` handles it too; `mcp.TOOL_ERRORS` and `AUTO_SYNC_ERRORS` are the backstop.
 - A search waits for `remote.QUERY_BUDGET` at most, the passes use `BACKGROUND_BUDGET` per request.
   Several requests of one `score` share one query budget (`HttpReranker`, TEI). Jev gets one call
   per `score`, because probabilities of separate calls do not share a scale: cut the texts, do not
   split.
+- A remote slice of `index.embed_dirty_units` is one request, so each answer is committed and a
+  budgeted pass overruns by one request at most. A refused request (`remote.REFUSED_INPUT`) is
+  probed with grepogram's own word, then taken one by one; a refused unit stays dirty. Never let one
+  unit block the queue.
 - `index.ensure_embedding_space(reembed=True)` asks the embedder before it drops any vector. Keep
   that order: a refused key must not cost the dense index.
 - A `RemoteError` reason is a string written here, with counts at most. Do not chain a decoding or
@@ -59,7 +67,8 @@ paths:
   sync, an import or a research run adds takes `load_sync_embedder`. A new call site picks by that,
   never by the provider.
 - A local copy that is not the bulk embedder is a `QueryEmbedder`, and that type is what makes
-  `index.check_query_parity` run, before a dense search and before a write. When the check fails, or
+  `index.check_query_parity` run, before a dense search and before a write. A remote bulk embedder
+  runs the same check once the index holds vectors, except on `--reembed`. When the check fails, or
   there is no vector to compare with, a pass leaves the units unembedded. It must not write them
   anyway (the index would later pass its own check) and must not fall back to the bulk embedder (the
   user was told it does not get them).
