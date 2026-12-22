@@ -22,7 +22,7 @@ from telethon.tl import functions, types
 from telethon.tl.types import messages as tl_messages
 from typer.testing import CliRunner
 
-from grepogram import accounts, cli, db, index, search, sources, sync, tg, units
+from grepogram import accounts, cli, db, index, jobs, search, sources, sync, tg, units
 from grepogram.config import ConfigError
 from grepogram.embed import FakeEmbedder
 from grepogram.models import (
@@ -5284,7 +5284,7 @@ async def test_a_job_cancelled_before_it_got_a_thread_does_not_run(
     release = threading.Event()
     ran: list[str] = []
     with ThreadPoolExecutor(max_workers=1) as pool:
-        monkeypatch.setattr(sync, "_WORKERS", pool)
+        monkeypatch.setattr(jobs, "_POOL", pool)
         pool.submit(release.wait, 10)
         call = asyncio.create_task(sync.joined_to_thread(lambda: ran.append("ran"), always=always))
         await asyncio.sleep(0.01)

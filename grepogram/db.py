@@ -40,6 +40,7 @@ from typing import Any
 
 import sqlite_vec
 
+from grepogram import jobs
 from grepogram.models import (
     DEFAULT_ACCOUNT,
     AccountRow,
@@ -463,6 +464,13 @@ class Connection(sqlite3.Connection):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.lock = threading.RLock()
+
+    def close(self) -> None:
+        """Close once no job is running (:func:`grepogram.jobs.drain`): one that writes through
+        this connection would crash the process."""
+        jobs.drain()
+        with self.lock:
+            super().close()
 
     def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
         cursor = self.cursor(_Cursor)

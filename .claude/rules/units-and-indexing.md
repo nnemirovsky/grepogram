@@ -160,7 +160,11 @@ paths:
   `discover_offline`, the MCP `research_discover` offline branch) — hands to a worker thread that
   writes goes through `sync.joined_to_thread`, never bare `asyncio.to_thread` (the MCP server uses it for its read-only threads too, so none outlives the stdout redirect): an `anyio` cancel scope (how the MCP server cancels a tool call) abandons
   the future rather than the job, and the `SyncLock` must not be released while a detached thread
-  still writes. A job still waiting for a thread of the helper's own pool is cancelled instead of
+  still writes. A repeated Ctrl-C tears the event loop down around that shield, so the wait also
+  sits at every place such a teardown reaches (`jobs.drain`): `db.Connection.close`, for the index
+  and `research.db` alike, `joined_to_thread` itself (an abandoned coroutine being closed blocks
+  there) and `SyncLock.__exit__` on a `KeyboardInterrupt` or `GeneratorExit`. A new connection
+  class or lock that guards a job's writes goes through it too. A job still waiting for a thread of the helper's own pool is cancelled instead of
   run, except with `always=True` (`index_pending`, the step that follows a cancelled fetch). The
   lanes of a sync run in a task of their own (`sync._run_lanes`), or an `anyio` scope would spin
   re-cancelling the caller while a lane joins its thread. A cancelled caller awaits the job inside a shielded

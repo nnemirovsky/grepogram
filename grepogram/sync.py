@@ -51,15 +51,15 @@ import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from types import TracebackType
 from typing import Any, Literal
 
 import anyio
 from telethon import errors, helpers, utils
 from telethon.tl import functions, types
 
-from grepogram import db, dialogs, index, leads, remote, tg, units
+from grepogram import db, dialogs, index, jobs, leads, remote, tg, units
 from grepogram.accounts import (
     UNAVAILABLE_ERRORS,
     AccountStopped,
@@ -109,9 +109,6 @@ log = logging.getLogger(__name__)
 
 BATCH_SIZE = 500
 JOIN_LOG_EVERY = 30.0
-_WORKERS = ThreadPoolExecutor(thread_name_prefix="grepogram")
-"""The threads :func:`joined_to_thread` runs on. A pool of its own, so a job that still waits for
-one can be cancelled (``asyncio`` hands no such handle out for its default executor)."""
 STRANDED_CHATS = 4
 """Chats outside the run's own that :func:`index_stranded` repairs per run."""
 RECUT_CHATS_PER_RUN = 4
@@ -583,6 +580,18 @@ class SyncLock(FileLock):
         return SyncInProgress(
             f"another sync is running (lock held on {self.path}); wait for it to finish"
         )
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        # an interrupt or an abandoned coroutine leaving the block: a job another task started
+        # under this lock may still be writing
+        if isinstance(exc, (GeneratorExit, KeyboardInterrupt, SystemExit)):
+            jobs.drain()
+        super().__exit__(exc_type, exc, tb)
 
 
 # --- one chat --------------------------------------------------------------------------------
@@ -1653,14 +1662,22 @@ async def joined_to_thread[T](
     ``always`` runs it all the same, for the step that must follow a cancelled fetch
     (:func:`index_pending`).
 
+    Ctrl-C pressed again tears the event loop down around the shield. The coroutine then cannot
+    unwind past the job: it waits for it where it is (:func:`grepogram.jobs.drain`), as every
+    connection's ``close`` and a :class:`SyncLock` left by such a teardown do.
+
     ``abort`` is for a cancellation and nothing else: a job that *raised* has already stopped,
     and the budget ``abort`` expires is the whole run's, shared by every account's queue — one
     chat's failed re-cut would otherwise end every other account's fetch at its next batch.
     """
-    submitted = _WORKERS.submit(job)
+    submitted = jobs.submit(job)
     future = asyncio.wrap_future(submitted)
     try:
         return await asyncio.shield(future)
+    except GeneratorExit:  # an abandoned coroutine being closed: nothing can be awaited here
+        if abort is not None:
+            abort()
+        raise
     except BaseException:
         if future.done():
             raise
@@ -1669,12 +1686,16 @@ async def joined_to_thread[T](
         if always or not submitted.cancel():
             await _join(future)
         raise
+    finally:
+        # nothing unwinds past a running job, or the locks above would be given up under it
+        jobs.drain(submitted)
 
 
 async def _join(future: "asyncio.Future[Any]") -> None:
     """Return once ``future``, the work of a cancelled caller, has ended, however many times the
     caller is cancelled again meanwhile; the caller re-raises what cancelled it."""
     with anyio.CancelScope(shield=True):
+        jobs.notice()
         while not future.done():
             try:
                 done, _ = await asyncio.wait({future}, timeout=JOIN_LOG_EVERY)

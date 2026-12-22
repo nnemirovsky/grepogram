@@ -225,7 +225,8 @@ Module rules live in `.claude/rules/` and load when Claude reads a file they cov
 `LinkKind`, the model providers and the research ones; the research row types too), `remote` (what
 remote models share: the HTTP client, retry budgets, errors, `is_private_host`, the consent
 fingerprint and guard; it imports nothing of grepogram's at module level, since `config` imports
-it), `db` (schema, migrations,
+it), `jobs` (the worker pool and the wait every teardown goes through before it closes a
+connection), `db` (schema, migrations,
 accessors), `tg` (per-account clients and sessions, auth errors, sign-in), `dialogs` (folders,
 fuzzy matching), `sources` (targets, resolution, coverage, status), `accounts` (who each
 signed-in account is — `signed_in_user`, `check_account`, `ask_account` — how a report names an
