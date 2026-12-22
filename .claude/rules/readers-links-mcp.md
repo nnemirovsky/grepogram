@@ -33,3 +33,19 @@ paths:
 - Never instantiate `FastMCP` at module level; `mcp.build_server()` runs after `setup_logging()`
   because `FastMCP.__init__` calls `logging.basicConfig`, and `main()` lowers the `mcp` logger to
   WARNING (the lowlevel server logs every request at INFO).
+- The floor is `mcp>=1.29` (`stateless_http`, `transport_security`). `anyio`, `starlette` and
+  `uvicorn` are direct dependencies because grepogram imports them.
+- `build_server(http=True)` is stateless streamable HTTP with SSE replies (`json_response=False`,
+  which is what sends headers at once and pings during a long call). Each request gets a fresh
+  server instance with no client capabilities: no elicitation, no session, and
+  `notifications/cancelled` cancels nothing (a disconnect or a shutdown does). Any new tool must
+  work without them. The stdio server is built with none of these options. Progress notifications
+  do work: they go out on the call's own stream (`mcp._reporting_progress`), which is what keeps
+  Claude Code from dropping a long call after five idle minutes, an SSE ping being no progress. They run in an anyio task group inside the request's cancel scope, so a cancel ends them while the tool still waits for its thread.
+- At `-v` the log still holds no argument or result over HTTP: `log.NOISY_LOGGERS` floors `mcp`
+  and `sse_starlette` at INFO (the latter logs every chunk at DEBUG), and `log._WithoutArguments`
+  cuts the SDK's root-logger validation warnings.
+- HTTP tests build a fresh server per test and run it inside
+  `async with server.session_manager.run():` (the app's lifespan does this once per instance).
+  httpx's `ASGITransport` sends no lifespan events and buffers the whole body, so streaming and
+  pings are tested against uvicorn on a loopback port.

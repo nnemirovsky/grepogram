@@ -195,6 +195,7 @@ from grepogram.research.searching import (
 from grepogram.research.sessions import (
     ENABLE_HINT,
     QUESTION_MAX_CHARS,
+    ApprovalChanged,
     ResearchDisabled,
     ResearchError,
     SessionStopped,
@@ -216,6 +217,7 @@ __all__ = [
     "PENDING_NOTE",
     "QUESTION_MAX_CHARS",
     "ResearchDisabled",
+    "ApprovalChanged",
     "ResearchError",
     "SNIPPET_CHARS",
     "SessionStopped",

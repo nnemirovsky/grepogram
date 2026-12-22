@@ -4,6 +4,7 @@ import stat
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -2272,3 +2273,59 @@ def test_upsert_messages_keeps_a_stored_topic_and_comment_relation_when_a_row_ha
     stored = db.get_message(conn, 1, 6)
     assert stored is not None and stored.topic_id is None
     assert stored.comment_of_chat_id is None and stored.comment_of_msg_id is None
+
+
+@pytest.mark.parametrize("start", ["empty", "v6"])
+def test_two_processes_migrating_one_index_at_once_both_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: str
+) -> None:
+    """Both read the old version before either writes: the second must find the first one's work
+    rather than apply the steps again."""
+    database = str(tmp_path / "index.db")
+    seed = db.connect(database)
+    if start == "v6":
+        with db.transaction(seed):
+            for version in range(db.BASE_VERSION, 7):
+                for statement in db.MIGRATIONS[version]:
+                    seed.execute(statement)
+            db.set_meta(seed, db.META_SCHEMA_VERSION, "6")
+    seed.close()
+    real = db.schema_version
+    both = threading.Barrier(2, timeout=10)
+    seen = threading.local()
+
+    def schema_version(conn: sqlite3.Connection) -> int:
+        version = real(conn)
+        if not getattr(seen, "once", False):
+            seen.once = True
+            both.wait()
+        return version
+
+    monkeypatch.setattr(db, "schema_version", schema_version)
+
+    def migrate() -> int:
+        conn = db.connect(database)
+        try:
+            return db.migrate(conn)
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(migrate) for _ in range(2)]
+        assert [result.result(30) for result in results] == [db.SCHEMA_VERSION] * 2
+
+
+def test_connect_waits_for_a_process_that_holds_a_new_file(tmp_path: Path) -> None:
+    """The switch to WAL does not call SQLite's busy handler, so ``connect`` waits itself."""
+    database = str(tmp_path / "index.db")
+    other = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN EXCLUSIVE")
+    release = threading.Timer(0.3, other.execute, ("COMMIT",))
+    release.start()
+    try:
+        conn = db.connect(database)
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        conn.close()
+    finally:
+        release.join()
+        other.close()

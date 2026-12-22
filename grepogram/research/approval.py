@@ -39,6 +39,7 @@ from grepogram.research.grants import (
     search_kinds,
 )
 from grepogram.research.sessions import (
+    ApprovalChanged,
     ResearchError,
     UnknownCandidate,
     UnknownSession,
@@ -550,6 +551,7 @@ def grant(
     *,
     via: GrantChannel,
     summary: str,
+    token: str | None = None,
     now: int | None = None,
 ) -> list[Grant]:
     """Record what a human approved after reading ``summary`` through ``via``.
@@ -559,7 +561,9 @@ def grant(
     after a :func:`confirm_token` that matches the summary rebuilt at confirm time
     (``confirm``) — and ``via`` has no default. The approval is validated again and its
     summary rebuilt: when it no longer matches the text the human saw (a probe changed what a
-    candidate is, another approval landed meanwhile) nothing is granted. One grant per
+    candidate is, another approval landed meanwhile), or ``token`` (:func:`confirm_token`, taken
+    when the summary was made) no longer matches, since a skip leaves the summary as it was,
+    :class:`ApprovalChanged` is raised and nothing is granted. One grant per
     candidate holds the actions not already live, and one per session action; a ``proposed``,
     ``skipped`` or ``failed`` candidate becomes ``approved``. The validation and the writing
     are one ``research.db`` transaction.
@@ -570,8 +574,10 @@ def grant(
         # validated inside the writing transaction: a skip or an exclusion landing between the
         # check and the write would otherwise be overwritten with a live grant
         approval = _prepare(rdb, conn, cfg, session_id, items)
-        if approval.summary != summary:
-            raise ResearchError(
+        if approval.summary != summary or (
+            token is not None and token != confirm_token(rdb, session_id, items, summary)
+        ):
+            raise ApprovalChanged(
                 "what this approval covers changed since its summary was shown; nothing was "
                 "granted",
                 APPROVE_HINT,
@@ -629,18 +635,21 @@ def skip(
     account stays in it; ``grepogram leave`` leaves). Skipping only narrows, so it needs no
     consent; a later approval can take a skipped candidate back."""
     require_enabled(cfg)
-    session = active_session(rdb, session_id)
-    wanted = list(dict.fromkeys(candidate_ids))
-    for candidate_id in wanted:
-        candidate = research_db.get_candidate(rdb, candidate_id)
-        if candidate is None or candidate.session_id != session.id:
-            raise UnknownCandidate(session.id, candidate_id)
-        if candidate.status not in _SKIPPABLE:
-            raise ResearchError(
-                f"candidate {candidate_id} is {candidate.status}; skipping it would undo nothing",
-                "leave a joined chat with `grepogram leave`, drop a source with `sources rm`",
-            )
+    # checked inside the writing transaction: a run landing between the check and the write
+    # would otherwise have what it just recorded overwritten with `skipped`
     with db.transaction(rdb):
+        session = active_session(rdb, session_id)
+        wanted = list(dict.fromkeys(candidate_ids))
+        for candidate_id in wanted:
+            candidate = research_db.get_candidate(rdb, candidate_id)
+            if candidate is None or candidate.session_id != session.id:
+                raise UnknownCandidate(session.id, candidate_id)
+            if candidate.status not in _SKIPPABLE:
+                raise ResearchError(
+                    f"candidate {candidate_id} is {candidate.status}; "
+                    "skipping it would undo nothing",
+                    "leave a joined chat with `grepogram leave`, drop a source with `sources rm`",
+                )
         for candidate_id in wanted:
             research_db.update_candidate(rdb, candidate_id, status="skipped")
         research_db.void_grants(rdb, session.id, candidate_ids=wanted)
@@ -858,11 +867,9 @@ def prepare_approval(
     (:func:`parse_approval`) with :func:`with_default_actions` applied, their summary, the
     command (:func:`approve_command`) the terminal channel asks through, and the token
     (:func:`confirm_token`) a confirmation without a terminal or a dialog must name."""
-    items = with_default_actions(rdb, session_id, parse_approval(tokens))
-    summary = approval_summary(rdb, conn, cfg, session_id, items)
-    return Approval(
-        tuple(items),
-        summary,
-        approve_command(session_id, items),
-        confirm_token(rdb, session_id, items, summary),
-    )
+    # one transaction, so the token's statuses are the ones the summary was rendered from
+    with db.transaction(rdb):
+        items = with_default_actions(rdb, session_id, parse_approval(tokens))
+        summary = approval_summary(rdb, conn, cfg, session_id, items)
+        token = confirm_token(rdb, session_id, items, summary)
+    return Approval(tuple(items), summary, approve_command(session_id, items), token)

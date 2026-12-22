@@ -1,4 +1,4 @@
-"""The MCP server: the search engine as tools for Claude Code, spoken over stdio.
+"""The MCP server: the search engine as tools for Claude Code, over stdio or streamable HTTP.
 
 :func:`build_server` registers the eighteen tools of the contract on a
 :class:`~mcp.server.fastmcp.FastMCP` named ``grepogram`` whose ``instructions`` carry the agent
@@ -16,9 +16,26 @@ stdout to stderr while the server starts, and :data:`stdout_to_stderr` does the 
 every tool body (:func:`guarded` / :func:`guarded_async`), so a stray ``print`` deep in a library
 cannot corrupt a JSON-RPC frame.
 
+``grepogram-mcp --http`` serves the same tools over streamable HTTP, stateless (no MCP session, so
+a restart or a reconnect breaks nothing) with every response an SSE stream. Three checks stand in
+front of it: the ``Host`` and ``Origin`` allow lists against DNS rebinding
+(``TransportSecuritySettings``) and, when ``GREPOGRAM_MCP_TOKEN`` is set, a bearer token
+(:class:`BearerAuth`). Without a token only a loopback address is served.
+
 The tools that talk to Telegram (``sync``, ``dialogs``, ``sources_add``, ``research_discover``,
 ``research_run``), ``research_approve``, which waits for the user's answer, and ``search``, which
-may refresh a stale index first, are coroutines; the offline readers are plain functions. Several
+may refresh a stale index first, are coroutines of their own; the offline tools are plain
+functions that :func:`guarded` runs on a worker thread
+(:func:`grepogram.sync.joined_to_thread`), and the coroutine tools hand their own database reads
+and writes over the same way, since a statement run on the loop waits there for whatever
+transaction holds the connection. The exception is the statements that
+:func:`grepogram.sync.sync_all`, :func:`grepogram.research.run` and an online
+:func:`grepogram.research.discover` run between their awaits: they are short, but one of them can
+still wait on the loop for a transaction of another thread (the index step of another account's
+chat in the same run, or, for a discover, a sync or a removal), and every client waits with it. A
+cancelled call (a client that hung up, a shutdown) never leaves a thread writing behind it. While
+a call runs, a client that sent a progress token is told every :data:`PROGRESS_EVERY_S` seconds
+that it is still working. Several
 Telegram accounts may be signed in at once: ``sync`` and the refresh inside ``search`` connect
 every one of them (:meth:`AppState.telegrams`) and go on without an account whose session is
 missing or signed out, reporting it with the command that signs it in; ``dialogs`` and
@@ -28,7 +45,9 @@ connection serialises its statements across threads (:class:`grepogram.db.Connec
 models serialise their own calls. Tool calls arrive concurrently, so nothing that one call could
 close under another is shared: every Telegram-using block builds and disconnects its own clients on
 private in-memory copies of the sessions (:func:`grepogram.tg.make_client`), syncs queue on
-``AppState.sync_lock`` instead of failing each other with ``SyncInProgress``, and config changes
+``AppState.sync_lock`` instead of failing each other with ``SyncInProgress``, source removals
+take turns on ``AppState.removal_lock``, which a sync waits on before it starts fetching, and
+config changes
 go through ``AppState.editing_config`` — the process-wide lock plus the cross-process
 :class:`grepogram.config.ConfigLock` — so neither two ``sources_add`` calls nor a CLI command in
 another terminal can overwrite each other's save.
@@ -37,12 +56,14 @@ The ``research_*`` tools drive :mod:`grepogram.research` over ``research.db``
 (:meth:`AppState.research_store`) and answer with the documents ``grepogram research … --json``
 prints. Each refuses while ``[research] enabled`` is false. ``research_approve`` puts the exact
 :func:`~grepogram.research.approval_summary` to the user: through MCP elicitation when the client
-can show a dialog, granting (``via="elicitation"``) only on an accepted answer whose ``approve``
-is ``true``; otherwise it answers with the summary and a ``confirm`` token bound to it
+can show a dialog (stdio only), granting (``via="elicitation"``) only on an accepted answer whose
+``approve`` is ``true``; otherwise it answers with the summary and a ``confirm`` token bound to it
 (:mod:`grepogram.consent`), and a second call with that token grants (``via="confirm"``). The
 token only binds the confirmation to exactly what was shown; the agent is expected to show the
 user the summary and confirm on their say-so, and a token whose summary no longer matches is
-refused. A client with a dialog cannot use the token.
+refused. A client with a dialog cannot use the token. Over HTTP there is no dialog — a stateless
+call carries no client capabilities — so the token path is the only one there, and the client's
+permission prompt on ``research_approve`` is the human gate.
 """
 
 import argparse
@@ -50,8 +71,12 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hmac
 import inspect
+import ipaddress
 import logging
+import os
+import signal
 import sqlite3
 import sys
 import threading
@@ -68,15 +93,20 @@ from collections.abc import (
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from types import TracebackType
+from types import FrameType, TracebackType
 from typing import Any, TextIO, TypedDict
 
+import anyio
+import uvicorn
 from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.lowlevel.server import request_ctx
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 from telethon import errors as tg_errors
 
-from grepogram import config, consent, db, embed, filters, research, research_db, tg
+from grepogram import config, consent, db, embed, filters, jobs, research, research_db, tg
 from grepogram import rerank as reranking
 from grepogram import search as retrieval
 from grepogram import sources as sourcing
@@ -94,6 +124,7 @@ from grepogram.models import (
     Grant,
     LimitOverrides,
     MessageView,
+    ResearchSession,
     SearchMode,
     SearchResult,
 )
@@ -108,6 +139,18 @@ from grepogram.tg import AuthRequired, OtherUser, SessionError
 log = logging.getLogger(__name__)
 
 SERVER_NAME = "grepogram"
+TOKEN_ENV = "GREPOGRAM_MCP_TOKEN"
+HTTP_HOST = "127.0.0.1"
+HTTP_PORT = 8765
+SHUTDOWN_GRACE_S = 5
+"""How long a stopping HTTP server waits for open requests before it cancels them."""
+PROGRESS_EVERY_S = 30.0
+"""How often a running call reports progress to a client that asked for it. Claude Code gives up
+on a remote call that says nothing for five minutes."""
+ALLOWED_HOSTS = tuple(
+    f"{name}{port}" for name in ("127.0.0.1", "localhost", "[::1]") for port in ("", ":*")
+)
+"""The ``Host`` headers the HTTP server answers to when no ``--allowed-host`` names others."""
 INSTRUCTIONS = """\
 grepogram searches a local index of the Telegram chats the user opted in to: hybrid retrieval \
 (stemmed BM25 fused with dense embeddings, then a cross-encoder rerank) over conversation \
@@ -146,8 +189,10 @@ which accounts), `authorized`; tell the \
 user what was found and why, and ask which to approve (only a candidate an online \
 `research_discover` probed can be approved; one found offline or past `probe_limit` needs \
 another online discover first); `research_approve` either shows the user the \
-exact summary in a dialog, or answers with `needs_confirmation`, the `summary` and a `confirm` \
-token — then show the user that summary verbatim, and only when they agree call \
+exact summary in a dialog, or — where the client has none, and always over HTTP — answers with \
+`needs_confirmation`, the `summary` and a `confirm` token (not proof that anyone agreed: the \
+client's permission prompt on `research_approve` is the human gate there) — \
+then show the user that summary verbatim, and only when they agree call \
 `research_approve` again with the same `items` and `confirm` (a token whose summary changed is \
 refused with a fresh one; never confirm on your own judgement); \
 `research_run`; analyse what it fetched with `search`, `thread` and `context`; `research_stop` \
@@ -156,6 +201,9 @@ when done (the sources stay). Approving a chat approves nothing found inside it.
 - Corroboration counts distinct origins: forwards and copies of one post are one source, not \
 independent confirmation, however many chats repeat them. Say so when a claim rests on one \
 forwarded post, and prefer evidence from independent chats.
+- When this server is reached over HTTP it runs on another machine than your shell: every \
+`grepogram` command in a hint or a `command` field is for the server's shell. Give it to the \
+user and never run it locally.
 - A result with `error` explains what went wrong and `hint` what to do next; `warnings` are \
 advisory and the hits alongside them are valid.
 """
@@ -170,6 +218,10 @@ LOCK_HINT = "another grepogram process (the CLI or a second server) is syncing; 
 SYNC_RUNNING = (
     "a sync started by another tool call is still running; the hits come from the index as it "
     "is — search again when it ends"
+)
+REMOVAL_RUNNING = (
+    "a source is still being removed; the hits come from the index as it is — search again when "
+    "it ends"
 )
 MODEL_HINT = (
     "for a local model install the dense extra (`uv sync --extra dense`) and restart the MCP "
@@ -400,7 +452,8 @@ class AppState:
     injects a fake). ``sync_lock`` lets one sync
     run at a time in this process — the explicit ``sync`` tool and the refresh inside ``search``
     queue behind each other rather than tripping over the cross-process
-    :class:`~grepogram.sync.SyncLock` — and :meth:`editing_config` serialises config changes.
+    :class:`~grepogram.sync.SyncLock` — ``removal_lock`` queues ``sources_remove`` calls, which
+    take that file lock too, and :meth:`editing_config` serialises config changes.
     """
 
     def __init__(
@@ -416,6 +469,8 @@ class AppState:
         self.conn = conn
         self.client_factory = client_factory
         self.sync_lock = asyncio.Lock()
+        self.removal_lock = asyncio.Lock()
+        self.research_running = False
         self._embedder = _ModelCache[Embedder]("embedding model")
         self._query_embedder = _ModelCache[Embedder]("query embedding model")
         self._reranker = _ModelCache[Reranker]("reranker model")
@@ -436,6 +491,13 @@ class AppState:
         if self._research is not None:
             self._research.close()
         self.conn.close()
+
+    async def removals_done(self) -> None:
+        """Wait out a ``sources_remove`` in flight, so the caller does not meet the
+        :class:`~grepogram.sync.SyncLock` it holds. The caller takes that lock before its next
+        ``await``, and a removal that starts after it is refused."""
+        async with self.removal_lock:
+            pass
 
     def config(self) -> Config:
         """The current config: ``config.toml`` as it is now, or the one given when there is no
@@ -671,34 +733,84 @@ def tool_failure(name: str, exc: Exception) -> ToolResult:
     return failure(exc)
 
 
-def guarded[**P](fn: Callable[P, ToolResult]) -> Callable[P, ToolResult]:
-    """Wrap a synchronous tool: stdout silenced, expected failures turned into results."""
+def guarded[**P](fn: Callable[P, ToolResult]) -> Callable[P, Coroutine[Any, Any, ToolResult]]:
+    """Wrap a synchronous tool: run on a worker thread, stdout silenced, expected failures turned
+    into results.
+
+    FastMCP calls a plain function on the event loop, so the body goes through
+    :func:`grepogram.sync.joined_to_thread`: the loop stays free, a cancelled call included, which
+    returns only once the thread is done, with stdout still redirected and nothing left writing. The
+    signature FastMCP reads is the wrapped function's.
+    """
 
     @functools.wraps(fn)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
-        with stdout_to_stderr:
-            try:
-                return fn(*args, **kwargs)
-            except TOOL_ERRORS as exc:
-                return tool_failure(fn.__name__, exc)
+    async def threaded(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
+        return await syncing.joined_to_thread(functools.partial(fn, *args, **kwargs))
 
-    return wrapper
+    return guarded_async(threaded)
 
 
 def guarded_async[**P](
     fn: Callable[P, Awaitable[ToolResult]],
 ) -> Callable[P, Coroutine[Any, Any, ToolResult]]:
-    """:func:`guarded` for a coroutine tool; the ``async def`` is all that differs."""
+    """:func:`guarded` for a tool that is a coroutine already."""
 
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> ToolResult:
         with stdout_to_stderr:
             try:
-                return await fn(*args, **kwargs)
+                return await _reporting_progress(functools.partial(fn, *args, **kwargs))
             except TOOL_ERRORS as exc:
                 return tool_failure(fn.__name__, exc)
 
     return wrapper
+
+
+# --- progress --------------------------------------------------------------------------------
+
+
+async def _reporting_progress[T](call: Callable[[], Awaitable[T]]) -> T:
+    """``await call()``, telling the client it is alive every :data:`PROGRESS_EVERY_S` meanwhile,
+    if it sent a progress token. A notification says how long the call has run and nothing about
+    it: no query, chat or message text.
+
+    The notifications run in a task group inside the request's cancel scope, so a cancellation
+    ends them at once, while ``call`` may still be waiting for its thread and the client has
+    already been answered."""
+    try:
+        request = request_ctx.get()
+    except LookupError:  # a tool called directly, outside any request
+        return await call()
+    token = None if request.meta is None else request.meta.progressToken
+    if token is None:
+        return await call()
+    session, request_id = request.session, str(request.request_id)
+
+    async def beat() -> None:
+        started = time.monotonic()
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY_S)
+            elapsed = time.monotonic() - started
+            try:
+                await session.send_progress_notification(
+                    token, elapsed, message="still working", related_request_id=request_id
+                )
+            except Exception as exc:  # the client is gone; the call ends on its own
+                log.debug("progress not sent: %s", type(exc).__name__)
+                return
+
+    results: list[T] = []
+    failure: BaseException | None = None
+    async with anyio.create_task_group() as group:
+        group.start_soon(beat)
+        try:
+            results.append(await call())
+        except BaseException as exc:  # raised outside the group, which would wrap it
+            failure = exc
+        group.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    return results[0]
 
 
 # --- tools -----------------------------------------------------------------------------------
@@ -741,12 +853,18 @@ async def search(
     cfg = state.config()
     warnings: list[str] = []
     synced = False
-    if _stale(state, cfg):
+    # every statement goes to a thread: on the loop it would wait there for whatever transaction
+    # holds the connection, and everything else with it
+    if await syncing.joined_to_thread(functools.partial(_stale, state, cfg)):
         synced, warnings = await _auto_sync(state, cfg)
-    selected = filters.resolve_filters(state.conn, cfg, chats, since, until)
-    result = await asyncio.to_thread(
-        _retrieve, state, cfg, query, selected, k, mode, rerank, full, accounts
-    )
+
+    def find() -> SearchResult:
+        selected = filters.resolve_filters(state.conn, cfg, chats, since, until)
+        return _retrieve(state, cfg, query, selected, k, mode, rerank, full, accounts)
+
+    # joined, not abandoned: a cancelled search must not leave a thread running past the stdout
+    # redirect
+    result = await syncing.joined_to_thread(find)
     result = dataclasses.replace(result, warnings=[*warnings, *result.warnings], synced=synced)
     return asdict(result)
 
@@ -780,18 +898,25 @@ async def _auto_sync(state: AppState, cfg: Config) -> tuple[bool, list[str]]:
     whatever ``search.auto_sync_budget_s`` is set to.
     """
     budget_s = cfg.search.auto_sync_budget_s
+    deadline = asyncio.get_running_loop().time() + budget_s
     try:
-        async with asyncio.timeout(budget_s):
+        async with asyncio.timeout_at(deadline):
             await state.sync_lock.acquire()
     except TimeoutError:
         log.warning("auto-sync skipped: a sync in this process still runs after %ss", budget_s)
         return False, [f"auto-sync skipped: {SYNC_RUNNING}"]
     try:
-        if not _stale(state, cfg):
+        if not await syncing.joined_to_thread(functools.partial(_stale, state, cfg)):
             log.debug("auto-sync: the index was refreshed while this call waited")
             return False, []
-        embedder = await asyncio.to_thread(state.embedder)
+        embedder = await syncing.joined_to_thread(state.embedder)
         async with state.telegrams() as accounts:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await state.removals_done()
+            except TimeoutError:
+                log.warning("auto-sync skipped: a source removal still runs after %ss", budget_s)
+                return False, [f"auto-sync skipped: {REMOVAL_RUNNING}"]
             report = await syncing.sync_all(
                 accounts.clients,
                 state.conn,
@@ -919,8 +1044,9 @@ async def sync(budget_s: int = 45) -> ToolResult:
     cfg = state.config()
     if not cfg.sources:
         return {"error": "no sources are configured", "hint": NO_SOURCES_HINT}
-    embedder = await asyncio.to_thread(state.embedder)
+    embedder = await syncing.joined_to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
+        await state.removals_done()
         report = await syncing.sync_all(
             accounts.clients,
             state.conn,
@@ -936,7 +1062,9 @@ async def sync(budget_s: int = 45) -> ToolResult:
         **asdict(report),
         "warnings": warnings,
         "accounts_skipped": skipped_list(accounts),
-        "index_age_min": retrieval.index_age_min(state.conn),
+        "index_age_min": await syncing.joined_to_thread(
+            functools.partial(retrieval.index_age_min, state.conn)
+        ),
     }
 
 
@@ -1041,12 +1169,17 @@ async def sources_add(
         added = await sourcing.add_source(
             state.config(), parsed, catalog, since=since, comments=comments, account=name
         )
-    # `db.upsert_chat` overwrites `source_id`, so a live source over an imported chat would drop
-    # the `import:` tag every protection of that history keys on; the CLI refuses the same way
-    sourcing.refuse_imported(state.conn, added.dialogs, name)
     dialog = None if added.folder is not None else added.dialogs[0]
-    with state.editing_config() as current:
-        state.save_config(sourcing.with_source(current, added.source, dialog))
+
+    def save() -> None:
+        # `db.upsert_chat` overwrites `source_id`, so a live source over an imported chat would
+        # drop the `import:` tag every protection of that history keys on; the CLI refuses the same
+        sourcing.refuse_imported(state.conn, added.dialogs, name)
+        with state.editing_config() as current:
+            state.save_config(sourcing.with_source(current, added.source, dialog))
+
+    # off the loop: a removal holds the config locks for as long as it deletes
+    await syncing.joined_to_thread(save)
     log.info("source %s added (%s)", added.source.id, added.title)
     return {
         "source": {"id": added.source.id, **asdict(added.source)},
@@ -1057,8 +1190,8 @@ async def sources_add(
     }
 
 
-@guarded
-def sources_remove(target: str) -> ToolResult:
+@guarded_async
+async def sources_remove(target: str) -> ToolResult:
     """Remove a source and delete the messages and index data of the chats no other source
     covers (offline; never leaves a chat on Telegram). `target` is a
     source id from `sources` (`folder:Argentina`, `chat:@name`, `work/chat:@name` for a source
@@ -1078,6 +1211,16 @@ def sources_remove(target: str) -> ToolResult:
     """
     state = _app()
     parsed = sourcing.parse_target(target)
+    async with state.removal_lock:
+        # a run changes sources and syncs at several points between its awaits; a sync takes the
+        # file lock at once, and one that already holds it makes the removal refuse
+        if state.research_running:
+            raise SyncLock(state.paths).busy()
+        return await syncing.joined_to_thread(functools.partial(_remove_source, state, parsed))
+
+
+def _remove_source(state: AppState, parsed: sourcing.Target) -> ToolResult:
+    """``sources_remove`` proper, on a worker thread."""
     with SyncLock(state.paths), state.editing_config() as current:
         removed = sourcing.remove_source(
             current, state.conn, parsed, has_session=sourcing.with_session(state.paths)
@@ -1194,6 +1337,18 @@ def research_start(
     return research.session_document(session)
 
 
+async def _research_session(
+    state: AppState, cfg: Config, session_id: int
+) -> tuple[sqlite3.Connection, ResearchSession]:
+    """``research.db`` and the active session ``session_id``, both read on a worker thread."""
+
+    def read() -> tuple[sqlite3.Connection, ResearchSession]:
+        rdb = state.research_store(cfg)
+        return rdb, research.active_session(rdb, session_id)
+
+    return await syncing.joined_to_thread(read)
+
+
 @guarded_async
 async def research_discover(session_id: int, offline: bool = False) -> ToolResult:
     """Find the chats a research session's chats lead to — links, hidden hyperlinks, mentions,
@@ -1209,8 +1364,7 @@ async def research_discover(session_id: int, offline: bool = False) -> ToolResul
     """
     state = _app()
     cfg = state.config()
-    rdb = state.research_store(cfg)
-    session = research.active_session(rdb, session_id)
+    rdb, session = await _research_session(state, cfg, session_id)
     if offline:
         report = await syncing.joined_to_thread(
             functools.partial(research.discover_offline, rdb, state.conn, cfg, session.id)
@@ -1262,11 +1416,13 @@ async def research_approve(
     when the user asks for that —, `global_search` / `paid_search` for the session.
 
     `summary` in the result is the exact text being approved: each target, the account,
-    membership, every action in words, that an added source is ongoing. A client with form
-    elicitation shows it to the user in a dialog and only their answer there grants anything
-    (`confirm` is refused on such a client). A client without one answers with
-    `needs_confirmation=true`, the `summary`, a `confirm` token bound to that exact summary and
-    the equivalent shell `command`: show the user the summary as written, and only after they
+    membership, every action in words, that an added source is ongoing. Over stdio, a client
+    with form elicitation shows it to the user in a dialog and only their answer there grants
+    anything (`confirm` is refused on such a client). For a client without one, and for every
+    client over HTTP, where there is no dialog, the result carries `needs_confirmation=true`, the
+    `summary`, a `confirm` token bound to that exact summary and the equivalent shell `command`
+    (for the machine the server runs on); the client's permission prompt on this tool is then the
+    human gate. Show the user the summary as written, and only after they
     agree call this again with the same `items` and `confirm` — a token whose summary no longer
     matches (a probe changed a candidate, other items) is refused with the fresh summary and
     token. `approved=true` comes with `grants`; `approved=false` means nothing was granted
@@ -1283,8 +1439,12 @@ async def research_approve(
     """
     state = _app()
     cfg = state.config()
-    rdb = state.research_store(cfg)
-    approval = research.prepare_approval(rdb, state.conn, cfg, session_id, items)
+
+    def prepare() -> tuple[sqlite3.Connection, research.Approval]:
+        rdb = state.research_store(cfg)
+        return rdb, research.prepare_approval(rdb, state.conn, cfg, session_id, items)
+
+    rdb, approval = await syncing.joined_to_thread(prepare)
     summary = approval.summary
     asked: ToolResult = {
         "session_id": session_id,
@@ -1308,10 +1468,33 @@ async def research_approve(
     if refused:
         log.info("research session %d: a confirmation token was refused", session_id)
         return {**to_confirm, "error": refused, "hint": CONFIRM_HINT}
-    granted = research.grant(
-        rdb, state.conn, cfg, session_id, approval.items, via="confirm", summary=summary
-    )
-    return _approved(rdb, session_id, granted, asked)
+
+    def grant() -> ToolResult:
+        try:
+            granted = research.grant(
+                rdb,
+                state.conn,
+                cfg,
+                session_id,
+                approval.items,
+                via="confirm",
+                summary=summary,
+                token=approval.token,
+            )
+        except research.ApprovalChanged as exc:
+            fresh = research.prepare_approval(rdb, state.conn, cfg, session_id, items)
+            return {
+                **asked,
+                "summary": fresh.summary,
+                "needs_confirmation": True,
+                "confirm": fresh.token,
+                "command": fresh.confirm_command,
+                "error": str(exc),
+                "hint": CONFIRM_HINT,
+            }
+        return _approved(rdb, session_id, granted, asked)
+
+    return await syncing.joined_to_thread(grant)
 
 
 async def _elicit_approval(
@@ -1340,16 +1523,21 @@ async def _elicit_approval(
     if not approved:
         log.info("research session %d: the user did not approve (%s)", session_id, answer.action)
         return {**asked, "answer": answer.action, "hint": DECLINED_HINT}
-    granted = research.grant(
-        rdb,
-        state.conn,
-        cfg,
-        session_id,
-        approval.items,
-        via="elicitation",
-        summary=approval.summary,
-    )
-    return {**_approved(rdb, session_id, granted, asked), "answer": answer.action}
+
+    def grant() -> ToolResult:
+        granted = research.grant(
+            rdb,
+            state.conn,
+            cfg,
+            session_id,
+            approval.items,
+            via="elicitation",
+            summary=approval.summary,
+            token=approval.token,
+        )
+        return _approved(rdb, session_id, granted, asked)
+
+    return {**await syncing.joined_to_thread(grant), "answer": answer.action}
 
 
 def _approved(
@@ -1414,13 +1602,17 @@ async def research_run(session_id: int) -> ToolResult:
     """
     state = _app()
     cfg = state.config()
-    rdb = state.research_store(cfg)
-    session = research.active_session(rdb, session_id)
-    embedder = await asyncio.to_thread(state.embedder)
+    rdb, session = await _research_session(state, cfg, session_id)
+    embedder = await syncing.joined_to_thread(state.embedder)
     async with state.sync_lock, state.telegrams() as accounts:
-        report = await research.run(
-            rdb, state.conn, cfg, state.paths, accounts.clients, session.id, embedder=embedder
-        )
+        await state.removals_done()
+        state.research_running = True
+        try:
+            report = await research.run(
+                rdb, state.conn, cfg, state.paths, accounts.clients, session.id, embedder=embedder
+            )
+        finally:
+            state.research_running = False
     document = research.report_document(report)
     return {
         **document,
@@ -1479,28 +1671,188 @@ TOOLS: tuple[Callable[..., Any], ...] = (
 # --- server ----------------------------------------------------------------------------------
 
 
-def build_server() -> FastMCP[Any]:
-    """A ``grepogram`` FastMCP server with the eighteen tools; docstrings are the descriptions."""
-    server: FastMCP[Any] = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
+def build_server(
+    http: bool = False,
+    *,
+    allowed_hosts: Sequence[str] = ALLOWED_HOSTS,
+    allowed_origins: Sequence[str] = (),
+) -> FastMCP[Any]:
+    """A ``grepogram`` FastMCP server with the eighteen tools; docstrings are the descriptions.
+
+    With ``http`` it is set up for streamable HTTP: stateless, answering with SSE streams, and
+    refusing a ``Host`` outside ``allowed_hosts`` (``host`` or ``host:*``) or an ``Origin``
+    outside ``allowed_origins``; a request without an ``Origin`` passes.
+    """
+    options: dict[str, Any] = {}
+    if http:
+        options = {
+            "stateless_http": True,
+            "json_response": False,
+            "transport_security": TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=list(allowed_hosts),
+                allowed_origins=list(allowed_origins),
+            ),
+        }
+    server: FastMCP[Any] = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS, **options)
     for tool in TOOLS:
         server.add_tool(tool, description=inspect.cleandoc(tool.__doc__ or ""))
     return server
 
 
+# --- HTTP ------------------------------------------------------------------------------------
+
+
+class BearerAuth:
+    """Pure ASGI middleware: every HTTP request carries ``Authorization: Bearer <token>``.
+
+    It only reads the request's headers and hands ``receive`` and ``send`` on untouched, so
+    responses stream as the app sends them, and ``lifespan`` passes through to start the session
+    manager. Any other kind of connection is closed.
+    """
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        if not token.strip():
+            raise ValueError("an empty bearer token authorizes nobody")
+        self.app = app
+        self._token = token.strip().encode("utf-8", "surrogateescape")
+
+    def _authorized(self, scope: Scope) -> bool:
+        sent = [value for name, value in scope["headers"] if name.lower() == b"authorization"]
+        if len(sent) != 1:
+            return False
+        scheme, _, credential = sent[0].partition(b" ")
+        return scheme.lower() == b"bearer" and hmac.compare_digest(credential.strip(), self._token)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan" or (scope["type"] == "http" and self._authorized(scope)):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        headers = [(b"www-authenticate", b"Bearer"), (b"content-length", b"0")]
+        await send({"type": "http.response.start", "status": 401, "headers": headers})
+        await send({"type": "http.response.body", "body": b""})
+
+
+def http_app(server: FastMCP[Any], token: str | None) -> ASGIApp:
+    """The ASGI app of a ``build_server(http=True)`` server, behind :class:`BearerAuth` when
+    there is a ``token``."""
+    app = server.streamable_http_app()
+    return app if token is None else BearerAuth(app, token)
+
+
+def _is_loopback(host: str) -> bool:
+    """Whether binding ``host`` is reachable from this machine only. A name other than
+    ``localhost``, a wildcard and an empty string (every interface) are not."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _Server(uvicorn.Server):
+    """uvicorn with signal handling that a repeated signal gets out of.
+
+    uvicorn's own handler only sets flags, and the shutdown then waits for a call's worker job
+    however long it takes. Its handlers also go before the run is torn down, and re-raise what
+    they caught. Here :func:`_serve_http` installs :meth:`handle_exit` around the whole run.
+    """
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        yield
+
+    @jobs.counting
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        jobs.press()
+        super().handle_exit(sig, frame)
+
+
+def _serve_http(app: ASGIApp, host: str, port: int) -> None:
+    """Run ``app`` under uvicorn until SIGINT or SIGTERM. The first one shuts down gracefully,
+    waiting for a job that writes; the third ends the process (:func:`grepogram.jobs.press`).
+
+    ``log_config=None`` leaves uvicorn's loggers to the handlers :func:`setup_logging` installed
+    (its own configuration writes the access log to stdout), and the access log is off.
+    """
+    server = _Server(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_config=None,
+            access_log=False,
+            lifespan="on",
+            ws="none",
+            # an unfinished request body would otherwise hold a stop open for good; a cancelled
+            # call that is writing is still waited for (`sync.joined_to_thread`)
+            timeout_graceful_shutdown=SHUTDOWN_GRACE_S,
+        )
+    )
+    handled = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.signal(sig, server.handle_exit) for sig in handled}
+    try:
+        server.run()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    """Entry point of ``grepogram-mcp``: serve the tools over stdio until the client hangs up.
+    """Entry point of ``grepogram-mcp``: serve the tools over stdio until the client hangs up,
+    or with ``--http`` over streamable HTTP until the process is stopped.
 
     Logging goes to stderr and the log file; stdout is redirected to stderr while the state
     loads and the server is built, and again while it shuts down, so nothing but the protocol
-    reaches it. A broken config or an index from a newer schema stops the start with a message.
+    reaches it (over HTTP, for the whole run). A broken config or an index from a newer schema
+    stops the start with a message, and so does ``--http`` on a non-loopback ``--host`` without
+    ``GREPOGRAM_MCP_TOKEN``.
     """
     parser = argparse.ArgumentParser(
-        prog="grepogram-mcp", description="grepogram MCP server for Claude Code (stdio)."
+        prog="grepogram-mcp",
+        description="grepogram MCP server for Claude Code (stdio, or streamable HTTP).",
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="Log at DEBUG level instead of INFO."
     )
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help=f"Serve streamable HTTP at /mcp instead of stdio. {TOKEN_ENV} sets the bearer token.",
+    )
+    parser.add_argument("--host", help=f"Address to bind with --http (default {HTTP_HOST}).")
+    parser.add_argument("--port", type=int, help=f"Port for --http (default {HTTP_PORT}).")
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        metavar="HOST[:PORT]",
+        help="A Host header to answer to with --http; host:* takes any port but needs one in the "
+        "header, which clients leave out on port 80 and 443, so name the bare host too. "
+        f"Repeatable; the ones given replace the default ({', '.join(ALLOWED_HOSTS)}).",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        metavar="ORIGIN",
+        help="An Origin header to accept with --http. Repeatable; without it a request that "
+        "carries one is refused.",
+    )
     args = parser.parse_args(argv)
+    http_only = (args.host, args.port, args.allowed_host, args.allowed_origin)
+    if not args.http and any(value is not None for value in http_only):
+        parser.error("--host, --port, --allowed-host and --allowed-origin need --http")
+    host = HTTP_HOST if args.host is None else args.host
+    port = HTTP_PORT if args.port is None else args.port
+    token = os.environ.get(TOKEN_ENV, "").strip() or None
+    if args.http and token is None and not _is_loopback(host):
+        raise SystemExit(
+            f"error: --host {host!r} is reachable from other machines; set {TOKEN_ENV} "
+            "or bind a loopback address"
+        )
     paths = Paths.from_env()
     setup_logging(paths, logging.DEBUG if args.verbose else logging.INFO)
     if not args.verbose:
@@ -1511,10 +1863,24 @@ def main(argv: Sequence[str] | None = None) -> None:
         except (ConfigError, db.SchemaError, db.ExtensionsUnsupported) as exc:
             raise SystemExit(f"error: {exc}") from exc
         bind(state)
-        server = build_server()
-    log.info("grepogram-mcp serving %s over stdio", paths.db_file)
+        if args.http:
+            server = build_server(
+                http=True,
+                allowed_hosts=args.allowed_host or ALLOWED_HOSTS,
+                allowed_origins=args.allowed_origin or (),
+            )
+        else:
+            server = build_server()
+    transport = f"HTTP on {host} port {port}" if args.http else "stdio"
+    log.info("grepogram-mcp serving %s over %s", paths.db_file, transport)
+    if args.http and token is None:
+        log.warning("%s is not set: every local process can call this server", TOKEN_ENV)
     try:
-        server.run(transport="stdio")
+        if args.http:
+            with contextlib.redirect_stdout(sys.stderr):
+                _serve_http(http_app(server, token), host, port)
+        else:
+            server.run(transport="stdio")
     finally:
         with contextlib.redirect_stdout(sys.stderr):
             unbind()

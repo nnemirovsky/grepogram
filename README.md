@@ -71,16 +71,17 @@ never inside one; see [Reading Text Out of Media](#reading-text-out-of-media).
 
 Two front ends share that index: `grepogram-mcp`, a stdio MCP server for Claude Code, Cursor,
 Codex or any other MCP client, and the `grepogram` CLI for the same searches in a terminal. The
-Claude Code plugin drives the CLI.
+Claude Code plugin drives the CLI. The MCP server can also [serve over HTTP](#mcp-over-http), for
+clients on other machines.
 
 The whole index lives in one SQLite file; research, once you switch it on, keeps your decisions
 in a second one beside it.
 
 ## Requirements
 
-- macOS. On Apple Silicon the models run on Metal (`mps`), otherwise on the CPU, and the default
-  paths follow macOS conventions. The code runs elsewhere with `GREPOGRAM_HOME` set, but that is
-  untested.
+- macOS, or a Linux server through [deploy/](deploy/README.md). On Apple Silicon the models run
+  on Metal (`mps`), otherwise on the CPU, and the default paths follow macOS conventions, so set
+  `GREPOGRAM_HOME` elsewhere. Linux has no Vision OCR.
 - [uv](https://docs.astral.sh/uv/). The project pins CPython 3.12 (`torch` and `sqlite-vec`
   wheels); uv installs it. The interpreter's `sqlite3` module must be able to load extensions,
   because sqlite-vec is one: uv's own managed builds and Homebrew's `python@3.12` can, while
@@ -294,6 +295,7 @@ diagnostics and logs to stderr and the log file.
 | `grepogram leave <target> [--account NAME]` | leave a group or channel on Telegram as the account, after confirmation (a typed-back code on a terminal, or the summary and a `--confirm` token for an agent); the one command that changes an account on Telegram, and it changes nothing in the config or the index |
 | `grepogram research …` | discover chats the index does not hold yet, from a question and seed chats: `start`, `discover`, `candidates`, `approve`, `skip`, `exclude`, `unexclude`, `run`, `status`, `stop`; off until `[research] enabled = true`. See [Research](#research-finding-chats-you-do-not-index-yet) |
 | `grepogram-mcp [-v]` | the MCP server over stdio (what an MCP client launches) |
+| `grepogram-mcp --http [--host H] [--port N] [--allowed-host H] [--allowed-origin O]` | the same server over streamable HTTP, see [MCP over HTTP](#mcp-over-http) |
 
 Chat ids are negative for groups, supergroups and channels (`-100…`); when one is a positional
 argument, put `--` before it: `grepogram sources add --since 2024-01-01 -- -1001234567890`.
@@ -996,7 +998,8 @@ grepogram research stop 1            # explores no further; the sources it added
   between — another candidate state, other items — it is refused and a fresh summary and token
   are printed. `accounts rm`, `leave` and `models remote` work the same way.
 - **Through MCP**, `research_approve` shows the summary in the client's dialog where it has one.
-  A client without a dialog gets the summary and a `confirm` token, and calls again with it.
+  A client without a dialog gets the summary and a `confirm` token, and calls again with it. Over
+  [HTTP](#mcp-over-http) there is never a dialog, so the token is the only way there.
 
 The token is not proof that a person agreed — an agent that runs the first step can read it. The
 human gate for an agent is the agent's own permission prompt, so keep these commands behind one.
@@ -1091,7 +1094,8 @@ is ticked — a decline, a cancel, an unticked box or a failed request grants no
 client cannot use a token. A client without one is answered with `needs_confirmation`, the
 `summary`, a `confirm` token and the equivalent CLI `command`; the agent shows the user the
 summary and, when they agree, calls `research_approve` again with the same `items` and that
-`confirm`. A token whose summary no longer matches is refused with a fresh one.
+`confirm`. A token whose summary no longer matches is refused with a fresh one. Every client of
+`grepogram-mcp --http` is answered this way, whether or not it has a dialog.
 
 Several CLI commands have **no tool here, deliberately**: `sources prune` and `prune-deleted`
 delete indexed history, `extract` and `recapture-links` are long flood-exposed network passes,
@@ -1122,6 +1126,71 @@ by `grepogram sources add` / `rm`, `auth --account`, `accounts rm`, `models remo
 undoes the other's. A model is loaded once and kept until its settings change, so confirming or
 withdrawing a remote one takes effect at the next tool call. A model that fails to load is not
 retried until its settings change or the server restarts.
+
+## MCP over HTTP
+
+`grepogram-mcp` speaks stdio by default, and that is the right choice when the MCP client runs on
+the machine that holds the index: the client starts the server itself, nothing listens on the
+network and there is no token to keep. Use `--http` when the client is somewhere else, for example
+grepogram on an always-on server that syncs by itself while you search from a laptop, or one server
+shared by several clients of yours. It serves the same eighteen tools as streamable HTTP at `/mcp`.
+Each request stands alone (there is no MCP session to lose on a restart) and replies are streamed,
+with a ping every 15 seconds while a long call runs, so a proxy does not drop the connection as
+idle. A ping is not progress to the client, so a client that sends a progress token is also told
+every 30 seconds that its call is still working (over stdio too).
+
+| flag | default | meaning |
+|---|---|---|
+| `--http` | off | serve HTTP instead of stdio |
+| `--host` | `127.0.0.1` | the address to bind |
+| `--port` | `8765` | the port to bind |
+| `--allowed-host HOST[:PORT]` | `127.0.0.1`, `localhost`, `[::1]`, each bare and with `:*` | a `Host` header to answer to, `host:*` for any port (the header must then carry one, so name the bare host too for port 80 or 443). Repeatable, and the ones given replace the defaults |
+| `--allowed-origin ORIGIN` | none | an `Origin` header to accept. Repeatable. A request with any other `Origin` is refused, one without is fine |
+
+The last four need `--http`.
+
+**Auth.** Set `GREPOGRAM_MCP_TOKEN` and every request must send
+`Authorization: Bearer <token>`, or it gets 401. Without it the server starts only on a loopback
+`--host`, and then every process on the machine can call it. A wrong `Host` gets 421 and a wrong
+`Origin` 403. grepogram does not serve TLS, so anything beyond loopback needs a tunnel or a proxy
+in front of it that does. The proxy should also limit connections and the time a client has to send
+its headers: the server itself does neither, and the token is checked only once the headers are
+complete.
+
+**Long calls and cancelling.** Claude Code gives a remote call 60 seconds to start answering and
+drops one that sends no progress for five minutes. Give the server's entry `"timeout": 1800000`
+(milliseconds), which also caps a call at that. An MCP cancel notification (`notifications/cancelled`)
+does nothing over HTTP, where each request stands alone: only closing the call's connection, or
+stopping the server, cancels it. `research_stop` voids the approvals a run has not used yet.
+
+**Try it locally.** This starts a server with a throwaway token, lists its tools and stops it
+(from a checkout, write `uv run grepogram-mcp`):
+
+```sh
+export GREPOGRAM_MCP_TOKEN=$(openssl rand -hex 32)
+grepogram-mcp --http &
+server=$!
+sleep 5
+printf 'Authorization: Bearer %s\n' "$GREPOGRAM_MCP_TOKEN" |
+  curl -sN http://127.0.0.1:8765/mcp -H @- \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+kill $server
+unset GREPOGRAM_MCP_TOKEN
+```
+
+**On a server.** [deploy/README.md](deploy/README.md) has a Docker Compose recipe: the HTTP server,
+a periodic sync and a Cloudflare Tunnel behind Cloudflare Access, with the Claude Code entry that
+connects to it.
+
+**Approvals and permissions.** Over HTTP there is no approval dialog: `research_approve` hands the
+agent the confirmation token in its first result. The client's permission prompt is then the only
+human gate, so never auto-allow `research_approve`, `research_run`, `sources_add`,
+`sources_remove`, `research_exclude` or `sync` for an HTTP server, and do not allow the whole
+server at once. A `grepogram` command in a tool's hint or `command` field is for the server's own
+shell, not the client's.
+[PRIVACY.md](PRIVACY.md#running-it-on-a-server) says who can read what when the server is remote.
 
 ## Configuration
 
@@ -1285,7 +1354,8 @@ admission_timeout_days = 30            # an unanswered admission request is give
 
 `GREPOGRAM_HOME=<dir>` puts every file (`config.toml`, `config.lock`, `session.session`,
 `sessions/`, `index.db`, `research.db`, `sync.lock`, `logs/`) under one directory; the tests use it. `GREPOGRAM_FAKE_MODELS=1`
-swaps both models for deterministic fakes (tests and CI only).
+swaps both models for deterministic fakes (tests and CI only). `GREPOGRAM_MCP_TOKEN` is the bearer
+token of `grepogram-mcp --http`, see [MCP over HTTP](#mcp-over-http).
 
 ## How Search Works
 
@@ -1458,7 +1528,15 @@ once with `SyncInProgress`; a research run reports `stopped_by: sync_busy` rathe
 `search` auto-sync turns it into a warning. Inside the MCP server, syncs queue instead: a `search` that finds the index stale while
 another tool call is already syncing waits for it — for at most `auto_sync_budget_s` seconds —
 and then searches the fresh index; a sync still running after that is reported as a warning and
-the search runs on the index as it is. A sync resolves its sources from the config as it is once
+the search runs on the index as it is. `sources_remove` calls queue behind each other, a sync or a
+stale `search` waits for a removal in progress (a `search` within the same budget), and a removal
+asked for during a `research_run` is refused.
+
+A stopped command or server first finishes the step that is writing. For a step that takes too
+long or never ends, the third Ctrl-C ends the process at once with exit code 130, closing and
+releasing nothing, and the next run repairs what it left as it does after any killed process.
+`grepogram-mcp --http` counts SIGINT and SIGTERM together, so one `docker stop` still shuts down
+cleanly. Over stdio it counts Ctrl-C, and a SIGTERM ends it at once. A sync resolves its sources from the config as it is once
 it holds the lock, so a source removed while the sync was still loading its model or connecting
 is not fetched again. Chats
 Telegram refuses (left, kicked, private) are marked `unavailable`, retried on every sync, and
@@ -1522,6 +1600,9 @@ lists what each model receives.
 Logs keep message text below DEBUG level, where it is replaced by its length and a short digest.
 grepogram starts no other process and launches no application: results carry links, and opening
 one is the reader's own click.
+
+With [`grepogram-mcp --http`](#mcp-over-http) the server listens on a port, and queries and results
+cross the network to the client, through whatever proxy or tunnel you put in between.
 
 ## Local Model Throughput
 

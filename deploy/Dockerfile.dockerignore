@@ -1,0 +1,10 @@
+# Only what the build copies; deploy/.env and everything else stays out of the context.
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!README.md
+!LICENSE
+!grepogram
+!deploy/sync-loop.sh
+**/__pycache__

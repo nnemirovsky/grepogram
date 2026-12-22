@@ -16,7 +16,9 @@ paths:
   one — `schema_version = 1` on the old chain names a `messages` table with no `indexed` and no
   `comment_of_*`. `db.migrate` decides every database explicitly, never by falling through: a
   file with no schema objects gets the whole schema and the version, one at `SCHEMA_VERSION` is
-  used as it is, one between `BASE_VERSION` and `SCHEMA_VERSION` that `MIGRATIONS` holds every
+  used as it is (read again under the
+  write lock of the transaction that applies the steps, since two processes may open one index at
+  once, and `connect` retries the WAL switch, which calls no busy handler), one between `BASE_VERSION` and `SCHEMA_VERSION` that `MIGRATIONS` holds every
   step for is walked up, and everything else — tables with no recorded version, a newer version,
   anything below `BASE_VERSION` (the dev chain's 1 through 4), a version no chain of steps
   reaches, a version `db.schema_version` cannot read at all — raises `SchemaError` telling the

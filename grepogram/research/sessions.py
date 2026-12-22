@@ -51,6 +51,10 @@ class ResearchError(Exception):
         self.hint = hint
 
 
+class ApprovalChanged(ResearchError):
+    """What an approval covers is no longer what the human was shown; nothing was granted."""
+
+
 class ResearchDisabled(ResearchError):
     """``[research] enabled`` is false, the default: research refuses every request."""
 

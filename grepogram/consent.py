@@ -10,7 +10,10 @@ the stale one is refused (:func:`problem`).
 
 A token is not a secret and not proof of a human — anyone who runs the first step reads it. What
 it guarantees is that a confirmation names exactly the text that was shown; the human gate is
-the agent harness's permission prompt on the confirming command, or the MCP client's dialog.
+the agent harness's permission prompt on the confirming command or tool call, or the MCP
+client's dialog. Over HTTP the MCP server has no dialog: the token path of ``research_approve``
+is the only one, the agent holds the token after the first call, and the client's permission
+prompt on the second is all that stands between it and a grant.
 """
 
 import hashlib

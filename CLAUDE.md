@@ -1,7 +1,8 @@
 # CLAUDE.md
 
 grepogram: local hybrid search over opt-in Telegram chats of one or more signed-in accounts,
-served to agents over MCP and the CLI (the Claude Code plugin in `plugin/` drives the CLI), with
+served to agents over MCP (stdio or streamable HTTP) and the CLI (the Claude Code plugin in
+`plugin/` drives the CLI), with
 an opt-in research mode that finds chats beyond them.
 Python 3.12 pinned, `uv` only (no pip, no global installs), developed on macOS.
 
@@ -23,7 +24,8 @@ Python 3.12 pinned, `uv` only (no pip, no global installs), developed on macOS.
   the Hugging Face cache
 - `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy` — lint, formatting and
   strict typing over `grepogram/` and `tests/` (`[tool.mypy] files`)
-- `uv run grepogram --help`, `uv run grepogram-mcp` — the CLI and the MCP server
+- `uv run grepogram --help`, `uv run grepogram-mcp` — the CLI and the MCP server (`--http` serves
+  it over streamable HTTP)
 - all checks pass before every commit; CI (`.github/workflows/ci.yml`) runs them with
   `--group dev` only, `GREPOGRAM_FAKE_MODELS=1` and `HF_HUB_OFFLINE=1`
 - **CI installs no extras**, so the pure-Python half of an extra that the tests import must be
@@ -151,6 +153,21 @@ never change the git identity.
   account that config no longer lists (`sources.AccountRemoved` — `accounts rm` saved while
   the target resolved), and `config.save` parses its own text back before writing, so no
   writer can leave a file `config.load` refuses and lock every command and the server out.
+- **MCP tools keep their blocking work off the event loop.** An offline tool is a plain function
+  wrapped by `mcp.guarded`, which runs it through `sync.joined_to_thread`, and a coroutine tool
+  takes `guarded_async` and hands its blocking work over the same way, every database statement of
+  its own included: on the loop it waits for whatever transaction holds the connection, and the
+  SSE pings and every other client wait with it. Not covered: the statements `sync.sync_all`,
+  `research.run` and an online `research.discover` run between their awaits, which can still stall
+  the loop behind another thread's transaction. A cancelled call waits for a thread that started,
+  locks held and stdout redirected. `sources_remove` calls queue on `AppState.removal_lock`, syncs
+  wait on it before taking the `SyncLock`, and a removal during a `research_run` is refused.
+  `guarded_async` also sends progress notifications (elapsed time and a fixed phrase, nothing
+  else) to a client that sent a progress token.
+- **Over HTTP the client's permission prompt is the only human gate.** The server is stateless, so
+  there is no elicitation and `research_approve` hands the agent the token. A non-loopback `--host`
+  refuses to start without `GREPOGRAM_MCP_TOKEN`. The bearer check is pure ASGI so that it neither
+  buffers a response nor swallows the lifespan.
 - grepogram launches nothing. It has no `open`, no `subprocess` outside the tests, and no
   platform dependency on macOS beyond its default paths: a result carries links and a human or an
   agent clicks one. The `open_message` tool, `links.open_link` and the `tg://resolve` /
@@ -193,6 +210,8 @@ Module rules live in `.claude/rules/` and load when Claude reads a file they cov
   `FakeEmbedder` (hashed bag of stems with a small RU/EN lexicon, 256-d) and `FakeReranker`. An
   autouse fixture sets it for every test; tests of the real loaders unset it themselves. It is
   read through `paths.env_flag` (`1`, `true`, `yes`, `on`), the one helper for such switches.
+- `GREPOGRAM_MCP_TOKEN`: the bearer token `grepogram-mcp --http` requires. It is stripped, and
+  blank means unset. stdio ignores it.
 - `HF_HUB_OFFLINE=1` — huggingface_hub's own flag, honoured rather than owned:
   `embed.load_cached_first` never retries with the network while it is set, so a model missing
   from the cache degrades the search instead of downloading. CI sets it for the whole suite,
@@ -206,7 +225,8 @@ Module rules live in `.claude/rules/` and load when Claude reads a file they cov
 `LinkKind`, the model providers and the research ones; the research row types too), `remote` (what
 remote models share: the HTTP client, retry budgets, errors, `is_private_host`, the consent
 fingerprint and guard; it imports nothing of grepogram's at module level, since `config` imports
-it), `db` (schema, migrations,
+it), `jobs` (the worker pool and the wait every teardown goes through before it closes a
+connection), `db` (schema, migrations,
 accessors), `tg` (per-account clients and sessions, auth errors, sign-in), `dialogs` (folders,
 fuzzy matching), `sources` (targets, resolution, coverage, status), `accounts` (who each
 signed-in account is — `signed_in_user`, `check_account`, `ask_account` — how a report names an
@@ -271,7 +291,7 @@ checked by `tests/test_plugin.py`:
   CLI JSON shapes (`index_age_min`, the hit and candidate fields, `summary` / `confirm` /
   `command` with exit 3), and a change to any of them is mirrored in `plugin/skills/*` (a test
   pins the field names and constants the skills quote);
-- the markdown under `plugin/` is deliberately not wrapped at 100 columns, unlike the rest of the
+- the markdown under `plugin/` (and `deploy/README.md`) is deliberately not wrapped at 100 columns, unlike the rest of the
   repo's markdown: Claude reads it, and a paragraph per line diffs fine;
 - never write the icon's file name in any text file (a test scans the top-level files and the
   project's own directories for it).
@@ -281,5 +301,9 @@ PyPI renders it too), `app-icon.svg` (the source of the plugin's icon PNG, expor
 `social-preview.png`, which is uploaded by hand in the repository settings. The paper plane is this
 project's own drawing: Telegram's API terms forbid using its official logo. The lettering is Onest
 (SIL OFL), outlined.
+
+`deploy/` is the server recipe (Dockerfile, compose file, sync loop, its own README) for
+`grepogram-mcp --http`. Only the loop script's interval check is tested (`tests/test_deploy.py`),
+so a change there is built and run by hand.
 
 Plans live in `docs/plans/`, finished ones in `docs/plans/completed/`.

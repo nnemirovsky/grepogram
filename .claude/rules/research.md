@@ -67,7 +67,8 @@ paths:
   which writes `research.approval.approval_summary` there and reads the typed-back code;
   `elicitation` — the MCP `research_approve` on a client with a dialog, granting only on an
   accepted answer whose strict-boolean `approve` is `true` (decline, cancel, an unticked box and
-  any failure grant nothing, and such a client cannot use a token); and `confirm` — the CLI's
+  any failure grant nothing, and such a client cannot use a token. Over HTTP no client has a
+  dialog); and `confirm` — the CLI's
   `--confirm <token>` or the MCP `confirm` argument on a client without a dialog, valid only
   for the token of the summary rebuilt at confirm time (`grepogram.consent`). The agent is
   expected to show the user the summary and confirm on their say-so; the gate that makes that a
@@ -148,7 +149,7 @@ paths:
   source that still does not resolve is a warning in the sync report, never only a log line
   (a run limited by `only` — research's — reports the sources it names alone). A
   candidate with no peer id gets no source.
-  `research.approval.grant` validates and writes in one `research.db` transaction; each session action is
+  `research.approval.grant` validates and writes in one `research.db` transaction, the token taken with the summary included (`token=`, `ApprovalChanged`), since a skip leaves the summary as it was; each session action is
   its own grant row, and a paid search pays only after `consume_grant` (one conditional
   `UPDATE`) succeeded, so one approval never pays twice. A global search sends the session's
   question and nothing else: `research.discovery.discover` is its only caller and picks the searches the

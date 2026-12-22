@@ -158,10 +158,25 @@ paths:
   exactly how this ships broken.
 - Work a sync — or a research pass (`media.run`, `research.discovery.discover` and `research.running.run`'s
   `discover_offline`, the MCP `research_discover` offline branch) — hands to a worker thread that
-  writes goes through `sync.joined_to_thread`, never bare `asyncio.to_thread`: an `anyio` cancel scope (how the MCP server cancels a tool call) abandons
+  writes goes through `sync.joined_to_thread`, never bare `asyncio.to_thread` (the MCP server uses it for its read-only threads too, so none outlives the stdout redirect): an `anyio` cancel scope (how the MCP server cancels a tool call) abandons
   the future rather than the job, and the `SyncLock` must not be released while a detached thread
-  still writes. The join is a `threading.Event` — a cancelled scope raises out of every `await`,
-  so it cannot be one — and it is **not** bounded: a bound would give the lock up over a live
+  still writes. A repeated Ctrl-C tears the event loop down around that shield, so the wait also
+  sits at every place such a teardown reaches (`jobs.drain`): `db.Connection.close`, for the index
+  and `research.db` alike, `joined_to_thread` itself (an abandoned coroutine being closed blocks
+  there) and `SyncLock.__exit__` on a `KeyboardInterrupt` or `GeneratorExit`. A new connection
+  class or lock that guards a job's writes goes through it too. A job may never end, so the third
+  signal of one wait calls `os._exit(130)` (`jobs.press`): nothing is closed or unlocked, and the
+  writer dies with the process. The count lives in `jobs` and starts over once no job is left.
+  `jobs.watching` (inside `joined_to_thread`) counts the SIGINTs an event loop takes before
+  `drain` does. A handler that calls `press` itself is marked `@jobs.counting`, as the HTTP
+  server's `_Server.handle_exit` is, and is left installed. That server installs it around the
+  whole run and keeps uvicorn from installing or re-raising anything (`capture_signals`). A job still waiting for a thread of the helper's own pool is cancelled instead of
+  run, except with `always=True` (`index_pending`, the step that follows a cancelled fetch). The
+  lanes of a sync run in a task of their own (`sync._run_lanes`), or an `anyio` scope would spin
+  re-cancelling the caller while a lane joins its thread. A cancelled caller awaits the job inside a shielded
+  `anyio.CancelScope` (a bare `await` raises out of a cancelled scope), so its locks stay held
+  while the event loop goes on serving others, and a second cancellation does not end the wait.
+  The wait is **not** bounded: a bound would give the lock up over a live
   writer in exactly the case it exists for (a big rebuild, an embedding backlog), and the next
   process would start writing against a database this one has not finished with. What keeps the
   wait short is the `abort` callback: the embedding step is paced by `SyncBudget`, so a
