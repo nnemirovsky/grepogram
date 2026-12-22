@@ -6,12 +6,16 @@ carries the API key (:func:`client`), one call with retries inside a time budget
 (:func:`request`, :func:`post_json`), errors that name the host and the status and nothing else,
 and the fingerprint a confirmation is bound to (:func:`fingerprint`, :func:`confirmed`).
 
+A confirmation can be withdrawn while a long pass runs, so the client of a model asks again before
+every request that carries content (:func:`consent_guard`): the config is read from disk, and a
+request it no longer covers is not sent (:class:`ConsentWithdrawn`).
+
 A request body is message text and a response body may quote it, so neither ever reaches an
 exception or the log, at any level. Redirects are not followed: one would send that text to a
 host the user did not confirm.
 
-This module imports nothing of grepogram's at run time, so the config can import it, and imports
-``httpx`` only when a client is built, so reading the config does not pay for it.
+This module imports nothing of grepogram's at module level, so the config can import it, and
+imports ``httpx`` only when a client is built, so reading the config does not pay for it.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -121,6 +126,18 @@ class RemoteQuotaError(RemoteError):
     hint = "wait for the endpoint's rate limit to reset or raise its quota"
 
 
+class ConsentWithdrawn(RemoteError):
+    """A request was not sent: the config on disk no longer confirms what would have gone."""
+
+    def __init__(self, host: str, kind: RemoteKind, reason: str) -> None:
+        super().__init__(host, reason=reason)
+        self.hint = f"confirm it again with `grepogram models remote --{kind}`"
+
+
+type Guard = Callable[[], None]
+"""Raises :class:`ConsentWithdrawn` when the next request must not be sent."""
+
+
 def explain(exc: RemoteError) -> str:
     """The failure and what to do about it, for a warning."""
     return f"{exc}; {exc.hint}"
@@ -145,6 +162,8 @@ def client(
     api_key_env: str,
     auth: AuthStyle,
     transport: httpx.BaseTransport | None = None,
+    *,
+    guard: Guard | None,
 ) -> httpx.Client:
     """An HTTP client for ``endpoint``, with the key of the environment variable ``api_key_env``.
 
@@ -152,6 +171,9 @@ def client(
     no key. Raises :class:`ModelUnavailable`, which names the variable and never its value. A
     private host is called directly: a proxy from the environment is for the public internet,
     and would be handed the text of a plain ``http://`` request.
+
+    ``guard`` runs before every ``POST``, retries included: all content goes by ``POST``, while
+    a ``GET`` only asks for the answer to what was already sent.
     """
     import httpx
 
@@ -171,6 +193,11 @@ def client(
             headers["api-key"] = key
         else:
             headers["Ocp-Apim-Subscription-Key"] = key
+
+    def before_send(request: httpx.Request) -> None:
+        if guard is not None and request.method == "POST":
+            guard()
+
     try:
         return httpx.Client(
             base_url=endpoint,
@@ -179,6 +206,7 @@ def client(
             follow_redirects=False,
             trust_env=not is_private_host(endpoint),
             transport=transport,
+            event_hooks={"request": [before_send]},
         )
     except Exception as exc:
         # the message of a bad proxy setting may quote the proxy's credentials
@@ -359,11 +387,17 @@ def confirmed(cfg: Config, kind: RemoteKind) -> bool:
     current = settings(cfg, kind)
     if current.provider == "local":
         return False
-    # a confirmation of more holds for less, never the other way round
-    withheld = withheld_from(cfg, kind)
+    identity = (kind, current.provider, current.endpoint, current.model)
+    return _covers(current.consent, identity, withheld_from(cfg, kind))
+
+
+def _covers(
+    consent: str, identity: tuple[RemoteKind, str, str, str], withheld: tuple[str, ...]
+) -> bool:
+    """Whether ``consent`` confirms sending what a config that keeps ``withheld`` back sends: a
+    confirmation of more holds for less, never the other way round."""
     return any(
-        current.consent
-        == fingerprint(kind, current.provider, current.endpoint, current.model, confirmed_without)
+        consent == fingerprint(*identity, confirmed_without)
         for size in range(len(withheld) + 1)
         for confirmed_without in itertools.combinations(withheld, size)
     )
@@ -387,6 +421,46 @@ def consent_value(cfg: Config, kind: RemoteKind) -> str:
     return fingerprint(
         kind, current.provider, current.endpoint, current.model, withheld_from(cfg, kind)
     )
+
+
+def consent_guard(cfg: Config, kind: RemoteKind) -> Guard:
+    """What the client of a ``kind`` model loaded from ``cfg`` asks before it sends content.
+
+    The config is read again from :attr:`~grepogram.models.Config.path`, without
+    :class:`~grepogram.config.ConfigLock` (a save replaces the file in one step). The provider,
+    endpoint and model there must still be the loaded ones, and the confirmation there must
+    cover what ``cfg`` sends. A file that cannot be read or parsed stops too, because consent
+    cannot be shown. A config built in memory has no file and nothing to withdraw.
+    """
+    path = cfg.path
+    loaded = settings(cfg, kind)
+    withheld = withheld_from(cfg, kind)
+    identity = (kind, loaded.provider, loaded.endpoint, loaded.model)
+
+    def check() -> None:
+        if path is None:
+            return
+        # not at module level: the config imports this module
+        from grepogram import config
+
+        host = urlsplit(loaded.endpoint).hostname or ""
+        try:
+            current = config.load_file(path)
+            now = settings(current, kind)
+            unchanged = fingerprint(kind, now.provider, now.endpoint, now.model) == fingerprint(
+                *identity
+            )
+        except Exception:
+            # not chained: the error may quote the file
+            raise ConsentWithdrawn(
+                host, kind, "the config cannot be read, so the confirmation cannot be shown"
+            ) from None
+        if not (unchanged and _covers(now.consent, identity, withheld)):
+            raise ConsentWithdrawn(
+                host, kind, "the confirmation was withdrawn or the model's settings changed"
+            )
+
+    return check
 
 
 def _normalized_url(url: str) -> str:

@@ -8,6 +8,7 @@ tools. Everything is an immutable, slotted dataclass so it serialises with ``dat
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypedDict
 
@@ -354,6 +355,9 @@ class Config:
     research: ResearchCfg = field(default_factory=ResearchCfg)
     accounts: list[AccountCfg] = field(default_factory=list)
     sources: list[Source] = field(default_factory=list)
+    path: Path | None = field(default=None, compare=False)
+    """The file this was read from, ``None`` for a config built in memory. A remote model reads it
+    again before it sends anything (:func:`grepogram.remote.consent_guard`)."""
 
     def account_names(self) -> tuple[str, ...]:
         """Every account this config knows: :data:`DEFAULT_ACCOUNT` first, then ``accounts``."""

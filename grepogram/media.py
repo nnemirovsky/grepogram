@@ -225,9 +225,9 @@ async def run(
                     ),
                 )
             except remote.RemoteError as exc:
-                log.warning("remote OCR failed; the extraction pass stops: %s", exc)
+                log.warning("remote OCR stopped the extraction pass: %s", exc)
                 warnings.append(
-                    f"remote OCR failed, so nothing more was read: {remote.explain(exc)}; "
+                    f"remote OCR stopped, so nothing more was read: {remote.explain(exc)}; "
                     "what is left stays pending"
                 )
                 break

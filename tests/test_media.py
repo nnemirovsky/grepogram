@@ -15,7 +15,7 @@ import pytest
 from telethon import errors
 from telethon.tl import functions, types
 
-from grepogram import db, extract, index, media, remote, search, sync, tg, units
+from grepogram import config, db, extract, index, media, remote, search, sync, tg, units
 from grepogram.extract import ExtractError
 from grepogram.models import (
     DEFAULT_ACCOUNT,
@@ -1667,8 +1667,8 @@ def _service(monkeypatch: pytest.MonkeyPatch, *answers: httpx.Response) -> list[
     monkeypatch.setattr(
         remote,
         "client",
-        lambda endpoint, env, auth, transport=None: real(
-            endpoint, env, auth, httpx.MockTransport(handle)
+        lambda endpoint, env, auth, transport=None, **kwargs: real(
+            endpoint, env, auth, httpx.MockTransport(handle), **kwargs
         ),
     )
     monkeypatch.setattr(time, "sleep", lambda _: None)
@@ -1757,3 +1757,45 @@ async def test_photos_wait_while_remote_ocr_is_not_confirmed(
 
     report = await media.run(conn, {DEFAULT_ACCOUNT: client}, _azure(monkeypatch), SyncBudget())
     assert report.failed == 2
+
+
+async def test_a_confirmation_withdrawn_between_photos_stops_the_pass(
+    conn: sqlite3.Connection,
+    scratch: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    paths = Paths.under(tmp_path / "home")
+    config.save(_azure(monkeypatch), paths)
+    location = "https://ocr.cognitiveservices.azure.com/results/1"
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            done = {"status": "succeeded", "analyzeResult": {"content": "text"}}
+            return httpx.Response(200, json=done)
+        config.update(
+            paths,
+            lambda c: dataclasses.replace(c, media=dataclasses.replace(c.media, ocr_consent="")),
+        )
+        return httpx.Response(202, headers={"Operation-Location": location})
+
+    real = remote.client
+    monkeypatch.setattr(
+        remote,
+        "client",
+        lambda endpoint, env, auth, transport=None, **kwargs: real(
+            endpoint, env, auth, httpx.MockTransport(handle), **kwargs
+        ),
+    )
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, config.load(paths), SyncBudget())
+
+    # the photo already submitted is read; the next one is never sent
+    assert [request.method for request in requests] == ["POST", "GET"]
+    assert (report.extracted, report.remaining) == (1, 1)
+    [warning] = report.warnings
+    assert "confirmation was withdrawn" in warning and "models remote --ocr" in warning

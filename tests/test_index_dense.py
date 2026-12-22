@@ -6,14 +6,15 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 from typer.testing import CliRunner
 
-from grepogram import cli, db, embed, filters, index, remote, sync, tg, units
-from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable
+from grepogram import cli, config, db, embed, filters, index, remote, sync, tg, units
+from grepogram.embed import FAKE_DIM, FakeEmbedder, ModelUnavailable, OpenAIEmbedder
 from grepogram.index import EmbeddingSpaceMismatch
 from grepogram.models import (
     DEFAULT_ACCOUNT,
@@ -1033,3 +1034,51 @@ def test_reembed_probes_with_one_request_of_the_batch_size(
     sizes: list[int] = []
     index.ensure_embedding_space(conn, _batched_remote(sizes, 1, batch), reembed=True)
     assert sizes == [min(total, batch, index.EMBED_BATCH)]
+
+
+# --- a confirmation withdrawn during a pass --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("batch", "allowed", "kept"),
+    [(4, 1, 0), (2, 2, 2)],
+    ids=["within a slice", "between slices"],
+)
+def test_a_withdrawn_confirmation_stops_the_pass_before_the_next_request(
+    conn: sqlite3.Connection,
+    loaded: chat_ru.Loaded,
+    paths: Paths,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: int,
+    allowed: int,
+    kept: int,
+) -> None:
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    cfg = Config(
+        models=ModelsCfg(
+            embed="text-embedding-test",
+            embed_provider="openai",
+            embed_endpoint="https://api.example.com/v1",
+            embed_api_key_env="GREPOGRAM_TEST_KEY",
+            embed_dim=2,
+            embed_batch=1,
+        )
+    )
+    consent = remote.consent_value(cfg, "embed")
+    config.save(replace(cfg, models=replace(cfg.models, embed_consent=consent)), paths)
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if len(sent) == allowed:
+            config.update(paths, lambda c: replace(c, models=replace(c.models, embed_consent="")))
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+
+    embedder = OpenAIEmbedder(config.load(paths), transport=httpx.MockTransport(handle))
+    total = db.count_dirty_units(conn)
+    assert total > batch
+    with pytest.raises(remote.ConsentWithdrawn):
+        index.embed_dirty_units(conn, embedder, batch=batch)
+    assert len(sent) == allowed
+    assert len(_vec_rowids(conn)) == kept
+    assert db.count_dirty_units(conn) == total - kept

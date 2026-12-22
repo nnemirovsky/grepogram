@@ -174,7 +174,11 @@ class AzureReader:
                 "run `grepogram models remote --ocr`"
             )
         self._client = remote.client(
-            cfg.media.ocr_endpoint, cfg.media.ocr_api_key_env, "subscription-key", transport
+            cfg.media.ocr_endpoint,
+            cfg.media.ocr_api_key_env,
+            "subscription-key",
+            transport,
+            guard=remote.consent_guard(cfg, "ocr"),
         )
         weakref.finalize(self, self._client.close)
 

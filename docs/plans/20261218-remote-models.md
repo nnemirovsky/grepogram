@@ -549,12 +549,33 @@ Checked by driving the CLI and the MCP server against loopback stubs in a throwa
 ⚠️ Found and left open:
 - a pass already running (`embed`, `sync`, `extract`) keeps the confirmation it started with:
   `models local` or a changed endpoint stops the next command or tool call, not that pass, which
-  goes on sending until it ends
+  goes on sending until it ends (closed by Task 12)
 - a third-party int8 ONNX `bge-m3` measured a parity of 0.9796 on short synthetic texts, just
   under `QUERY_PARITY_MIN` = 0.98; measure the README recipe's file on the real index before
   relying on the ONNX backend
 
-### Task 12: [Final] Update documentation
+### ➕ Task 12: Stop a running pass on withdrawal and set the parity threshold
+
+**Files:**
+- Modify: `grepogram/remote.py`, `grepogram/models.py` (`Config.path`), `grepogram/config.py`
+  (`load_file`), `grepogram/embed.py`, `grepogram/rerank.py`, `grepogram/extract.py`,
+  `grepogram/media.py`, `grepogram/cli.py`
+- Modify: `tests/test_remote.py`, `tests/test_index_dense.py`, `tests/test_media.py`
+
+- [x] a remote pass reads the config from disk before every request that carries content and
+  stops when the kind is no longer confirmed for the settings the model was loaded with, or when
+  the file cannot be read or parsed: `remote.consent_guard`, an `httpx` request hook on every
+  `POST` (retries included), raising `ConsentWithdrawn`, a `RemoteError`, so committed slices
+  stay and the rest waits. No `ConfigLock` is held; `config.write_private` replaces the file in
+  one step, so a save is never read half-written
+- [x] query embedding and reranking in a long-running MCP server: every tool call reads the
+  config again (`AppState.config`) and the model caches are keyed by the consent, and the same
+  hook guards their requests
+- [x] tests: withdrawal between two requests of one slice, between slices and between photos; an
+  unrelated config change does not stop the pass
+- [ ] `QUERY_PARITY_MIN` measured on the README recipe's int8 file
+
+### Task 13: [Final] Update documentation
 
 - [ ] README.md: remote models (providers, `models remote`, what is sent, `extract
   --retry-failed` after enabling OCR), and the bulk-in-the-cloud / queries-local setup with the
@@ -566,6 +587,8 @@ Checked by driving the CLI and the MCP server against loopback stubs in a throwa
   fingerprint rule, `models` among the CLI-only commands; `.claude/rules/models.md` (remote
   loaders, no network at load, use-time degrade sites, bulk vs query embedder, the parity
   check)
+- [ ] README.md and PRIVACY.md say that `models local` or a changed endpoint or model also stops
+  a running pass before its next request
 - [ ] move this plan to `docs/plans/completed/`
 
 ## Post-Completion

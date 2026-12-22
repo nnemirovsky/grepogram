@@ -8,12 +8,15 @@ import sys
 import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
-from grepogram import embed, remote
+from grepogram import config, embed, remote
 from grepogram.models import Config, MediaCfg, ModelsCfg
+from grepogram.paths import Paths
 from grepogram.remote import (
     BACKGROUND_BUDGET,
     QUERY_BUDGET,
@@ -82,7 +85,9 @@ def _client(
     key_env: str = KEY_ENV,
     auth: remote.AuthStyle = "bearer",
 ) -> httpx.Client:
-    return remote.client(endpoint, key_env, auth, transport=httpx.MockTransport(handler))
+    return remote.client(
+        endpoint, key_env, auth, transport=httpx.MockTransport(handler), guard=None
+    )
 
 
 def _status(status: int, **headers: str) -> httpx.Response:
@@ -457,3 +462,108 @@ def test_an_embed_confirmation_holds_for_less_and_never_for_more(
 
     consent = remote.consent_value(cfg(*confirmed_as), "embed")
     assert remote.confirmed(cfg(*now, consent), "embed") is holds
+
+
+# --- a withdrawn confirmation ----------------------------------------------------------------
+
+
+def _on_disk(tmp_path: Path) -> tuple[Paths, Config]:
+    """A confirmed remote embedder saved to disk, and the config as loaded from there."""
+    cfg = Config(
+        models=ModelsCfg(
+            embed_provider="openai",
+            embed_endpoint=ENDPOINT,
+            embed_api_key_env=KEY_ENV,
+            embed_dim=2,
+        )
+    )
+    consent = remote.consent_value(cfg, "embed")
+    paths = Paths.under(tmp_path / "home")
+    config.save(replace(cfg, models=replace(cfg.models, embed_consent=consent)), paths)
+    return paths, config.load(paths)
+
+
+def _edit_models(paths: Paths, **changes: Any) -> None:
+    config.update(paths, lambda cfg: replace(cfg, models=replace(cfg.models, **changes)))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"embed_consent": ""},
+        {"embed_endpoint": "https://other.example.com/v1"},
+        {"embed": "another-model"},
+        {"embed_provider": "local"},
+    ],
+    ids=["withdrawn", "endpoint", "model", "provider"],
+)
+def test_the_guard_stops_once_the_confirmation_no_longer_holds(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    paths, cfg = _on_disk(tmp_path)
+    guard = remote.consent_guard(cfg, "embed")
+    guard()
+    _edit_models(paths, **changes)
+    with pytest.raises(remote.ConsentWithdrawn) as caught:
+        guard()
+    assert "models remote --embed" in caught.value.hint
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"embed_batch": 7}, {"rerank": "another"}, {"query_provider": "local"}],
+    ids=["batch", "other kind", "sends less"],
+)
+def test_the_guard_lets_an_unrelated_change_pass(tmp_path: Path, changes: dict[str, Any]) -> None:
+    paths, cfg = _on_disk(tmp_path)
+    _edit_models(paths, **changes)
+    remote.consent_guard(cfg, "embed")()
+
+
+def test_a_confirmation_of_less_does_not_cover_a_model_loaded_to_send_more(
+    tmp_path: Path,
+) -> None:
+    paths, cfg = _on_disk(tmp_path)
+    narrowed = replace(cfg, models=replace(cfg.models, query_provider="local"))
+    _edit_models(
+        paths,
+        query_provider="local",
+        embed_consent=remote.consent_value(narrowed, "embed"),
+    )
+    remote.consent_guard(narrowed, "embed")()
+    with pytest.raises(remote.ConsentWithdrawn):
+        remote.consent_guard(cfg, "embed")()
+
+
+@pytest.mark.parametrize("content", ["[models\n", "nonsense = 1\n", None])
+def test_the_guard_stops_when_the_config_cannot_show_consent(
+    tmp_path: Path, content: str | None
+) -> None:
+    paths, cfg = _on_disk(tmp_path)
+    if content is None:
+        paths.config_file.unlink()
+    else:
+        paths.config_file.write_text(content, encoding="utf-8")
+    with pytest.raises(remote.ConsentWithdrawn):
+        remote.consent_guard(cfg, "embed")()
+
+
+def test_a_retry_is_not_sent_after_the_confirmation_is_withdrawn(tmp_path: Path) -> None:
+    paths, cfg = _on_disk(tmp_path)
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        _edit_models(paths, embed_consent="")
+        return httpx.Response(503)
+
+    client = remote.client(
+        ENDPOINT,
+        KEY_ENV,
+        "bearer",
+        transport=httpx.MockTransport(handle),
+        guard=remote.consent_guard(cfg, "embed"),
+    )
+    with client, pytest.raises(remote.ConsentWithdrawn):
+        remote.post_json(client, "embeddings", {}, budget=BACKGROUND_BUDGET)
+    assert len(sent) == 1

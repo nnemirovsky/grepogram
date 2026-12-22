@@ -204,14 +204,20 @@ def require_account(cfg: Config, name: str) -> str:
 
 def load(paths: Paths) -> Config:
     """Read ``paths.config_file``; a missing file means all defaults."""
+    return load_file(paths.config_file)
+
+
+def load_file(path: Path) -> Config:
+    """:func:`load` for a file named outright; the result remembers it (:attr:`Config.path`)."""
     try:
-        text = paths.config_file.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return Config()
+        return Config(path=path)
     try:
-        return loads(text)
+        cfg = loads(text)
     except ConfigError as exc:
-        raise ConfigError(f"{paths.config_file}: {exc}", exc.hint) from exc
+        raise ConfigError(f"{path}: {exc}", exc.hint) from exc
+    return dataclasses.replace(cfg, path=path)
 
 
 def loads(text: str) -> Config:

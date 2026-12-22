@@ -207,7 +207,11 @@ class HttpReranker:
         self.name = models.rerank
         self._flavor: HttpFlavor = flavor
         self._client = remote.client(
-            models.rerank_endpoint, models.rerank_api_key_env, models.rerank_auth, transport
+            models.rerank_endpoint,
+            models.rerank_api_key_env,
+            models.rerank_auth,
+            transport,
+            guard=remote.consent_guard(cfg, "rerank"),
         )
         # closed once nothing holds the reranker, so never under a call still using it
         weakref.finalize(self, self._client.close)
@@ -294,7 +298,11 @@ class JevReranker:
         self.name = models.rerank
         self._style = style
         self._client = remote.client(
-            models.rerank_endpoint, models.rerank_api_key_env, models.rerank_auth, transport
+            models.rerank_endpoint,
+            models.rerank_api_key_env,
+            models.rerank_auth,
+            transport,
+            guard=remote.consent_guard(cfg, "rerank"),
         )
         weakref.finalize(self, self._client.close)
 

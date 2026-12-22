@@ -240,7 +240,11 @@ class OpenAIEmbedder:
         self.batch = models.embed_batch
         self._send_dimensions = models.embed_send_dimensions
         self._client = remote.client(
-            models.embed_endpoint, models.embed_api_key_env, models.embed_auth, transport
+            models.embed_endpoint,
+            models.embed_api_key_env,
+            models.embed_auth,
+            transport,
+            guard=remote.consent_guard(cfg, "embed"),
         )
         # closed once nothing holds the embedder, so never under a call still using it
         weakref.finalize(self, self._client.close)

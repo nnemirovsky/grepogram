@@ -1982,7 +1982,8 @@ def models_local(
     """Withdraw the confirmation of remote models: nothing is sent to them until confirmed again.
 
     With no --embed, --rerank or --ocr it withdraws every confirmation. The provider settings
-    stay as they are, so a model left remote is simply off.
+    stay as they are, so a model left remote is simply off. A sync, embed or extract that is
+    already running stops before its next request.
     """
     kinds = _named_kinds(embed_kind, rerank_kind, ocr_kind) or list(MODEL_KINDS)
     paths = Paths.from_env()
