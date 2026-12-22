@@ -1,7 +1,7 @@
 [project]
 name = "grepogram"
 dynamic = ["version"]
-description = "Local hybrid search over opt-in Telegram chats, served to agents over MCP and the CLI"
+description = "Hybrid search over a local index of opt-in Telegram chats, served to agents over MCP and the CLI"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

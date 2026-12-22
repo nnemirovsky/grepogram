@@ -47,7 +47,8 @@ paths:
   committed slices stay; `embed_cmd` first waits out a per-minute rate limit) and `media.run` (no
   more photos). A new caller of `embed`, `embed_query` or
   `score` handles it too; `mcp.TOOL_ERRORS` and `AUTO_SYNC_ERRORS` are the backstop.
-- A search waits for `remote.QUERY_BUDGET` at most, the passes use `BACKGROUND_BUDGET` per request.
+- Each remote stage of a search has its own `remote.QUERY_BUDGET`, and a stalled body can take it to
+  about twice that; the passes use `BACKGROUND_BUDGET` per request.
   Several requests of one `score` share one query budget (`HttpReranker`, TEI). Jev gets one call
   per `score`, because probabilities of separate calls do not share a scale: cut the texts, do not
   split.

@@ -55,6 +55,7 @@ from dataclasses import asdict
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, NoReturn, TextIO
+from urllib.parse import urlsplit
 
 import typer
 from telethon import TelegramClient, functions, types, utils
@@ -786,7 +787,9 @@ def import_cmd(
         ),
     ] = None,
 ) -> None:
-    """Index a Telegram Desktop export of a chat this account can no longer open (offline).
+    """Index a Telegram Desktop export of a chat this account can no longer open (asks Telegram
+    nothing; what it adds is embedded as a sync's is, so a confirmed remote embedder that embeds
+    what a sync adds is sent it).
 
     Export the chat from Telegram Desktop as JSON (Settings → Advanced → Export Telegram data,
     machine-readable format), then point this at the directory it wrote. The messages are stored,
@@ -866,7 +869,7 @@ def _retitled(
 def _embed_imported(conn: sqlite3.Connection, embedder: Embedder | None) -> int | None:
     """Embed the units the import just cut; ``None`` when no model was there to do it.
 
-    The import is offline and the messages are searchable lexically the moment they are indexed,
+    The messages are searchable lexically the moment they are indexed,
     so a missing model or a failing endpoint is a warning and never a failure — `grepogram embed`
     finishes the job.
     """
@@ -923,7 +926,8 @@ def embed_cmd(
         ),
     ] = False,
 ) -> None:
-    """Embed the units the dense index does not hold yet (offline; needs the embedding model)."""
+    """Embed the units the dense index does not hold yet, with the local model or the remote one
+    you confirmed (which is then sent their text)."""
     paths, cfg, conn = _load()
     try:
         try:
@@ -1062,7 +1066,8 @@ def search_cmd(
         bool, typer.Option("--json", help="Print the result as JSON and nothing else.")
     ] = False,
 ) -> None:
-    """Search the indexed chats (offline); every hit carries a link that opens the message and
+    """Search the indexed chats without asking Telegram; a confirmed remote model is sent the
+    query (a reranker the text it ranks too). Every hit carries a link that opens the message and
     names the accounts that reach its chat."""
     _, cfg, conn = _load()
     try:
@@ -1822,19 +1827,31 @@ def _kinds_to_confirm(cfg: Config, named: Sequence[RemoteKind]) -> list[RemoteKi
     return waiting
 
 
+_UNIT_PARTS = (
+    "each with its date and time and its sender's name (or Telegram id), the names of attached "
+    "files and any text read out of photos, PDFs and DOCX files"
+)
+"""What :func:`grepogram.units.render_line` puts around a message's text."""
+
+
 def _embed_sends(cfg: Config) -> list[str]:
     """What a confirmed remote embedder is sent."""
     when = (
-        "on `grepogram embed`; what a sync adds is embedded on this machine and not sent then"
+        "on `grepogram embed`, which sends whatever has no vector yet; what a sync or an import "
+        "adds, in a research run too, is embedded on this machine and not sent then"
         if cfg.models.sync_embedder == "query"
-        else "at each sync and on `grepogram embed`"
+        else "after each sync, including the one the MCP server runs before a search when the "
+        "index is stale, after an import, in a research run and on `grepogram embed`"
     )
     sends = [
         "the text of every indexed message, private chats and other people's messages "
-        f"included ({when})"
+        f"included, {_UNIT_PARTS} ({when})"
     ]
     if cfg.models.query_provider != "local":
-        sends.append("every search query")
+        sends.append(
+            "every search query; a search may also send a few stored messages, to check the "
+            "endpoint against the stored vectors"
+        )
     return sends
 
 
@@ -1843,13 +1860,23 @@ def _sent_to(cfg: Config, kind: RemoteKind) -> list[str]:
         return _embed_sends(cfg)
     if kind == "rerank":
         return [
-            "every search query",
+            "every search query, in every search mode, unless that search turns reranking off",
             "the text of the messages each search ranks, which can be any indexed message, "
-            "private chats and other people's messages included",
+            f"private chats and other people's messages included, {_UNIT_PARTS}",
         ]
     return [
-        "the photos in every indexed chat, private chats and other people's photos included, "
-        "as media extraction reads them"
+        "the image of each photo `grepogram extract` reads, in any indexed chat, private chats "
+        "and other people's photos included"
+    ]
+
+
+def _withheld(cfg: Config, kind: RemoteKind) -> list[str]:
+    """What a ``kind`` model is not sent, where a reader could take silence for more."""
+    if kind != "embed" or cfg.models.query_provider != "local":
+        return []
+    return [
+        "search queries: they are embedded on this machine. This is about the embedder only: a "
+        "remote reranker, once confirmed, is sent every search query"
     ]
 
 
@@ -1872,18 +1899,33 @@ def _remote_summary(cfg: Config, kinds: Sequence[RemoteKind]) -> str:
             "    sends:",
             *(f"      - {sent}" for sent in _sent_to(cfg, kind)),
         ]
-    lines.append(
-        "chats that a research run adds are indexed like any other, so theirs are sent too"
-    )
+        withheld = _withheld(cfg, kind)
+        if withheld:
+            lines += ["    does not send:", *(f"      - {kept}" for kept in withheld)]
+    lines += [
+        "chats that a research run adds are indexed like any other, so theirs are sent too",
+        "PRIVACY.md lists exactly what each model receives",
+    ]
     return "\n".join(lines)
 
 
-def _remote_notes(conn: sqlite3.Connection, kinds: Sequence[RemoteKind]) -> list[str]:
+def _remote_notes(conn: sqlite3.Connection, cfg: Config, kinds: Sequence[RemoteKind]) -> list[str]:
     """What is shown with the summary but is no part of the token."""
     notes: list[str] = []
     if "embed" in kinds:
         units, characters = db.unit_totals(conn)
-        notes.append(f"a full re-embed would send {units} units, {characters} characters now")
+        notes.append(
+            f"the index holds {units} units, {characters} characters now; a full re-embed sends "
+            f"each of them, cut to {remote.text_limit(cfg.models.max_seq_length)} characters"
+        )
+        reranker = remote.settings(cfg, "rerank")
+        if reranker.provider != "local" and "rerank" not in kinds:
+            state = "confirmed" if remote.confirmed(cfg, "rerank") else "not confirmed yet"
+            host = _shown(urlsplit(reranker.endpoint).hostname or reranker.endpoint)
+            notes.append(
+                f"the reranker at {host} is remote and {state}: once confirmed it is sent every "
+                "search query and the text it ranks"
+            )
     if "ocr" in kinds:
         notes.append(_OCR_PARKED_NOTE)
     return notes
@@ -1901,7 +1943,8 @@ def _with_consent(cfg: Config, kind: RemoteKind, value: str) -> Config:
 
 @models_app.command("status")
 def models_status(as_json: JsonOption = False) -> None:
-    """Show each model's provider, endpoint and model, and whether a remote one is confirmed.
+    """Show each model's provider, endpoint and model, whether a remote one is confirmed, and
+    who embeds search queries and what a sync adds.
 
     A local model has no endpoint to show: the one a config may still hold is neither used nor
     checked, so it is not printed.
@@ -1917,6 +1960,11 @@ def models_status(as_json: JsonOption = False) -> None:
             "model": None if local and kind == "ocr" else current.model,
             "confirmed": remote.confirmed(cfg, kind),
         }
+    remote_embed = cfg.models.embed_provider != "local"
+    queries = remote_embed and cfg.models.query_provider != "local"
+    synced = remote_embed and cfg.models.sync_embedder == "bulk"
+    document["embed"]["queries_embedded_by"] = "remote" if queries else "local"
+    document["embed"]["sync_embedded_by"] = "remote" if synced else "local"
     if as_json:
         _echo_json(document)
         return
@@ -1934,6 +1982,10 @@ def models_status(as_json: JsonOption = False) -> None:
             )
         )
     _print_table(("kind", "provider", "endpoint", "model", "confirmed"), rows)
+    unconfirmed = "" if document["embed"]["confirmed"] else ", not confirmed, so not at all"
+    for what, by_remote in (("search queries are", queries), ("what a sync adds is", synced)):
+        who = f"the remote endpoint{unconfirmed}" if by_remote else "this machine"
+        typer.echo(f"{what} embedded by: {who}")
 
 
 @models_app.command("remote")
@@ -1950,14 +2002,15 @@ def models_remote(
     terminal it asks there first (type back the code it shows). Without one, or with --json, it
     prints what would be sent where and a confirmation token, changes nothing and exits 3; the
     same command with --confirm TOKEN confirms while that summary still holds. The confirmation
-    is bound to the provider, the endpoint URL and the model: change one and the model stays off
-    until it is confirmed again.
+    is bound to the provider, the endpoint URL and the model, and for the embedder to whether it
+    gets search queries and each sync's messages: change one of the first three, or let it get
+    more, and the model stays off until it is confirmed again.
     """
     named = _named_kinds(embed_kind, rerank_kind, ocr_kind)
     paths, cfg, conn = _load()
     try:
         kinds = _kinds_to_confirm(cfg, named)
-        notes = _remote_notes(conn, kinds)
+        notes = _remote_notes(conn, cfg, kinds)
     finally:
         conn.close()
     summary = _remote_summary(cfg, kinds)

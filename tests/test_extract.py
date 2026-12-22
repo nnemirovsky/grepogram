@@ -839,6 +839,16 @@ def test_azure_read_gives_up_on_a_photo_that_is_never_done(photo: Path, clock: _
     [
         (httpx.Response(400, json={"error": {"code": "InvalidRequest"}}),),
         (httpx.Response(413),),
+        (httpx.Response(415),),
+        (httpx.Response(422),),
+        (_accepted(), httpx.Response(200, json={"status": "canceled"})),
+        (_accepted(), httpx.Response(200, json={"status": "skipped"})),
+        (
+            _accepted(),
+            httpx.Response(
+                200, json={"status": "failed", "error": {"code": "secret words, free text"}}
+            ),
+        ),
         (
             _accepted(),
             httpx.Response(
@@ -868,6 +878,7 @@ def test_azure_read_fails_one_file_only(
         ((httpx.Response(404),), remote.RemoteError),
         ((httpx.Response(202),), remote.RemoteError),
         ((_accepted(), httpx.Response(200, json={"status": "odd"})), remote.RemoteError),
+        ((_accepted(), httpx.Response(200, json={"status": "succeeded"})), remote.RemoteError),
     ],
 )
 def test_azure_read_raises_what_is_the_endpoints_fault(
@@ -887,6 +898,7 @@ def test_azure_read_raises_what_is_the_endpoints_fault(
         "http://ocr.cognitiveservices.azure.com/documentintelligence/analyzeResults/abc",
         "https://ocr.cognitiveservices.azure.com:8443/analyzeResults/abc",
         "https://ocr.cognitiveservices.azure.com@evil.example.com/analyzeResults/abc",
+        "https://user:pw@ocr.cognitiveservices.azure.com/analyzeResults/abc",
         "/documentintelligence/analyzeResults/abc",
     ],
 )

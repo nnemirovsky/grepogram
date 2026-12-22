@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -1261,3 +1262,75 @@ def test_parity_samples_the_shortest_units_of_an_index_of_long_ones(
     (sample,) = _inner(query).batches
     shortest = min(_units(conn).values(), key=lambda unit: (len(unit.text), unit.id))
     assert shortest.text in sample
+
+
+def _tilted(cosine: float) -> CountingEmbedder:
+    """Every vector turned away from the stored one until their cosine is ``cosine``."""
+
+    class Tilted(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            out = []
+            for row in super().embed(texts):
+                free = row.index(0.0)
+                turned = [cosine * value for value in row]
+                turned[free] = math.sqrt(1 - cosine**2)
+                out.append(turned)
+            return out
+
+    return Tilted()
+
+
+@pytest.mark.parametrize(("cosine", "trusted"), [(0.90, False), (0.97, True)])
+def test_the_parity_threshold_lies_between_wrong_pooling_and_int8(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, cosine: float, trusted: bool
+) -> None:
+    query = _query_embedder(_tilted(cosine))
+    if trusted:
+        index.check_query_parity(conn, query)
+    else:
+        with pytest.raises(index.QueryParityError, match="0.9000"):
+            index.check_query_parity(conn, query)
+
+
+def test_parity_refuses_an_embedder_that_returns_nan(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    class Broken(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[math.nan] * self.dim for _ in texts]
+
+    with pytest.raises(index.QueryParityError, match="nan"):
+        index.check_query_parity(conn, _query_embedder(Broken()))
+
+
+def test_parity_samples_the_shortest_units_when_all_are_long(
+    conn: sqlite3.Connection, embedded: CountingEmbedder
+) -> None:
+    query = _query_embedder()
+    query.sample_chars = 1
+    index.check_query_parity(conn, query)
+    assert _inner(query).batches
+
+
+def test_parity_stands_when_its_result_cannot_be_saved(
+    conn: sqlite3.Connection, embedded: CountingEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def busy(*args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "set_meta", busy)
+    index.check_query_parity(conn, _query_embedder())
+
+
+def test_the_reembed_probe_holds_no_stored_text(
+    conn: sqlite3.Connection, loaded: chat_ru.Loaded
+) -> None:
+    asked: list[list[str]] = []
+
+    class Recording(CountingEmbedder):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            asked.append(list(texts))
+            return super().embed(texts)
+
+    index.ensure_embedding_space(conn, Recording(), reembed=True)
+    assert asked and set(asked[0]) == {index._PROBE_TEXT}

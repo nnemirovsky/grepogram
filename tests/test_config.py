@@ -1082,3 +1082,8 @@ def test_a_key_in_place_of_the_variable_name_is_refused_without_echoing_it(
     with pytest.raises(ConfigError, match=rf"{section}\.{kind}_api_key_env") as caught:
         config.loads(text)
     assert "SECRET123" not in f"{caught.value} {caught.value.hint}"
+
+
+def test_httpx_never_logs_a_request_url(tmp_path: Path) -> None:
+    setup_logging(Paths.under(tmp_path), "DEBUG")
+    assert logging.getLogger("httpx").level >= logging.WARNING

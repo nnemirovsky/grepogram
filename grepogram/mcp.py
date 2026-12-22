@@ -109,9 +109,12 @@ log = logging.getLogger(__name__)
 
 SERVER_NAME = "grepogram"
 INSTRUCTIONS = """\
-grepogram searches the Telegram chats the user opted in to, locally: hybrid retrieval (stemmed \
-BM25 fused with dense embeddings, then a cross-encoder rerank) over conversation units — time \
-windows, reply threads and channel posts — in Russian and English. How to use it well:
+grepogram searches a local index of the Telegram chats the user opted in to: hybrid retrieval \
+(stemmed BM25 fused with dense embeddings, then a cross-encoder rerank) over conversation \
+units — time \
+windows, reply threads and channel posts — in Russian and English. If the user confirmed a \
+remote model, the query or message text may go to that endpoint (a remote reranker gets both). \
+How to use it well:
 - Run 2-3 query variants per question: Russian and English, the specific term and the concept, \
 synonyms (for example "ВНЖ", "residence permit", "residencia"). Prefer mode "lexical" for exact \
 tokens such as bank names, IDs or prices.

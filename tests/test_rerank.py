@@ -11,9 +11,10 @@ from typing import Any
 import httpx
 import pytest
 
-from grepogram import embed, remote
+from grepogram import config, embed, remote
 from grepogram.embed import DEFAULT_MAX_SEQ_LENGTH, ModelUnavailable
 from grepogram.models import Config, ModelsCfg
+from grepogram.paths import Paths
 from grepogram.remote import RemoteError
 from grepogram.rerank import (
     BATCH_SIZE,
@@ -846,3 +847,92 @@ def test_http_rerankers_cut_each_text_to_four_characters_a_token(flavor: HttpFla
     cfg = replace(cfg, models=replace(cfg.models, max_seq_length=10))
     HttpReranker(cfg, flavor, transport=httpx.MockTransport(handle)).score("q", ["x" * 500])
     assert sent == ["x" * 40]
+
+
+def _saved_remote(provider: str, tmp_path: Path) -> tuple[Paths, Config]:
+    cfg = jev_config() if provider == "jev" else remote_config(provider)  # type: ignore[arg-type]
+    paths = Paths.under(tmp_path / "home")
+    config.save(cfg, paths)
+    return paths, config.load(paths)
+
+
+def _withdraw(paths: Paths) -> None:
+    config.update(paths, lambda c: replace(c, models=replace(c.models, rerank_consent="")))
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("provider", ["cohere", "tei", "jev"])
+def test_a_loaded_reranker_sends_nothing_once_withdrawn(provider: str, tmp_path: Path) -> None:
+    paths, cfg = _saved_remote(provider, tmp_path)
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(503)
+
+    transport = httpx.MockTransport(handle)
+    reranker: Reranker = (
+        JevReranker(cfg, transport=transport)
+        if provider == "jev"
+        else HttpReranker(cfg, provider, transport=transport)  # type: ignore[arg-type]
+    )
+    _withdraw(paths)
+    with pytest.raises(remote.ConsentWithdrawn):
+        reranker.score("q", ["a"])
+    assert sent == []
+
+
+@pytest.mark.usefixtures("key")
+def test_withdrawing_stops_tei_before_its_second_request(tmp_path: Path) -> None:
+    paths, cfg = _saved_remote("tei", tmp_path)
+    endpoint = Endpoint("tei")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        _withdraw(paths)
+        return endpoint(request)
+
+    reranker = HttpReranker(cfg, "tei", transport=httpx.MockTransport(handle))
+    with pytest.raises(remote.ConsentWithdrawn):
+        reranker.score("q", ["1"] * 40)
+    assert len(endpoint.requests) == 1
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("provider", ["cohere", "jev"])
+def test_a_rerank_call_uses_the_query_budget(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budgets: list[remote.Budget] = []
+
+    def post_json(client: object, path: str, payload: Any, *, budget: remote.Budget) -> object:
+        budgets.append(budget)
+        raise RemoteError("api.example.com", reason="enough")
+
+    monkeypatch.setattr(remote, "post_json", post_json)
+    reranker: Reranker = Jev().reranker() if provider == "jev" else Endpoint("cohere").reranker()
+    with pytest.raises(RemoteError, match="enough"):
+        reranker.score("q", ["1"])
+    assert budgets == [remote.QUERY_BUDGET]
+
+
+@pytest.mark.usefixtures("key")
+@pytest.mark.parametrize("provider", ["cohere", "tei", "jev"])
+def test_the_reranker_sends_the_key_the_way_rerank_auth_says(provider: str) -> None:
+    cfg = jev_config() if provider == "jev" else remote_config(provider)  # type: ignore[arg-type]
+    cfg = replace(cfg, models=replace(cfg.models, rerank_auth="api-key"))
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(400)
+
+    transport = httpx.MockTransport(handle)
+    reranker: Reranker = (
+        JevReranker(cfg, transport=transport)
+        if provider == "jev"
+        else HttpReranker(cfg, provider, transport=transport)  # type: ignore[arg-type]
+    )
+    with pytest.raises(RemoteError):
+        reranker.score("q", ["a"])
+    assert sent[0].headers["api-key"] == KEY
+    assert "Authorization" not in sent[0].headers

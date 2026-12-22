@@ -137,7 +137,7 @@ shares no code with this one and ships separately. Cloud-native hosting is out o
   check. The result is kept in `meta` per settings fingerprint,
   so a one-shot CLI search does not pay for it every time.
 - **Consent is a fingerprint in `config.toml`**: `sha256(kind | provider | normalized endpoint
-  URL | model)` truncated, written by `grepogram models remote` under `ConfigLock` and
+  URL | model)`, and for the embedder also what the config keeps from it, truncated, written by `grepogram models remote` under `ConfigLock` and
   recomputed by the loader. The key and auth style are not part of it. Like every token in this
   project it proves only that what was confirmed is what runs: an agent with file-edit access
   could write it by hand, and the human gate for an agent is the harness permission prompt that
@@ -612,7 +612,7 @@ claim to catch it. Unmeasured: an x86 CPU, a fine-tune of `bge-m3`, the real ind
   a running pass before its next request
 - [x] ➕ CONTRIBUTING.md: the `onnx` extra, `httpx.MockTransport`, the consent rule for remote
   models, and where the search eval is described (README, under Rerankers)
-- [x] move this plan to `docs/plans/completed/` (done at the end of the run)
+- [ ] move this plan to `docs/plans/completed/` (done at the end of the run)
 
 ### ➕ Task 13: Code review fixes
 

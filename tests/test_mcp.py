@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from mcp import types as mcp_types
 from mcp.server.elicitation import AcceptedElicitation, CancelledElicitation, DeclinedElicitation
@@ -41,6 +42,7 @@ from grepogram.models import (
     ChatRow,
     Config,
     MessageRow,
+    ModelsCfg,
     ResearchCfg,
     Source,
     SyncReport,
@@ -2541,3 +2543,121 @@ def test_a_key_pasted_as_the_variable_name_stays_out_of_results_and_the_log(
     assert state.embedder() is None
     assert state.embed_error is not None and "models.embed_api_key_env" in state.embed_error
     assert "SECRET123abc" not in state.embed_error + caplog.text
+
+
+async def test_search_embeds_the_query_with_the_query_embedder(
+    state: tools.AppState, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = _split_models(monkeypatch)
+    _vectors(conn)
+    state.save_config(replace(CFG, models=_confirmed_split()))
+
+    result = await tools.search("Recoleta", rerank=False)
+
+    assert result["hits"] and result["warnings"] == []
+    assert sent == []
+
+
+def _confirmed_split(**changes: Any) -> ModelsCfg:
+    """A confirmed remote bulk embedder beside a local query copy."""
+    models = replace(
+        CFG.models,
+        embed="fake",
+        embed_provider="openai",
+        embed_endpoint="https://api.example.com/v1",
+        embed_api_key_env="GREPOGRAM_TEST_KEY",
+        embed_dim=FakeEmbedder().dim,
+        query_provider="local",
+        **changes,
+    )
+    consent = remote.consent_value(replace(CFG, models=models), "embed")
+    return replace(models, embed_consent=consent)
+
+
+def _split_models(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(
+        embed,
+        "load_embedder",
+        lambda c: embed.OpenAIEmbedder(c, transport=httpx.MockTransport(handle)),
+    )
+    return sent
+
+
+def test_state_drops_the_bulk_embedder_once_it_would_get_more(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = _split_models(monkeypatch)
+    state = bind()
+    models = _confirmed_split()
+    state.save_config(replace(CFG, models=models))
+    state.load_embedder(state.config())
+
+    state.save_config(replace(CFG, models=replace(models, query_provider="same")))
+
+    with pytest.raises(ModelUnavailable, match="models remote --embed"):
+        state.load_query_embedder(state.config())
+    assert sent == []
+
+
+def test_state_reloads_the_reranker_once_it_is_confirmed(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    monkeypatch.setenv("GREPOGRAM_TEST_KEY", "test-key-value")
+    state = bind()
+    models = replace(
+        CFG.models,
+        rerank_provider="cohere",
+        rerank_endpoint="https://api.example.com/v2",
+        rerank_api_key_env="GREPOGRAM_TEST_KEY",
+    )
+    state.save_config(replace(CFG, models=models))
+    with pytest.raises(ModelUnavailable, match="models remote --rerank"):
+        state.load_reranker(state.config())
+
+    consent = remote.consent_value(replace(CFG, models=models), "rerank")
+    state.save_config(replace(CFG, models=replace(models, rerank_consent=consent)))
+
+    assert state.load_reranker(state.config()).name == models.rerank
+
+
+def test_state_loads_the_query_embedder_again_for_another_onnx_file(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads: list[str] = []
+
+    def load(cfg: Config) -> embed.Embedder:
+        loads.append(cfg.models.onnx_file)
+        return FakeEmbedder()
+
+    monkeypatch.setattr(embed, "load_query_embedder", load)
+    state = bind()
+    models = replace(CFG.models, query_provider="local", local_backend="onnx")
+    for name in ("a.onnx", "a.onnx", "b.onnx"):
+        state.load_query_embedder(replace(CFG, models=replace(models, onnx_file=name)))
+
+    assert loads == ["a.onnx", "b.onnx"]
+
+
+async def test_sync_says_why_the_query_embedder_would_not_load(
+    bind: Callable[..., tools.AppState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(cfg: Config) -> embed.Embedder:
+        raise ModelUnavailable("the onnx extra is missing")
+
+    monkeypatch.setattr(embed, "load_query_embedder", missing)
+    state = bind()
+    models = replace(
+        CFG.models, query_provider="local", local_backend="onnx", sync_embedder="query"
+    )
+    state.save_config(replace(CFG, models=models))
+
+    assert state.embedder() is None
+    assert state.embed_error == "the onnx extra is missing"

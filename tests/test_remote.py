@@ -520,6 +520,40 @@ def test_the_guard_lets_an_unrelated_change_pass(tmp_path: Path, changes: dict[s
     remote.consent_guard(cfg, "embed")()
 
 
+@pytest.mark.parametrize("kind", ["embed", "rerank", "ocr"])
+def test_the_guard_stops_a_withdrawn_model_of_every_kind(
+    tmp_path: Path, kind: remote.RemoteKind
+) -> None:
+    built = Config(
+        models=ModelsCfg(
+            embed_provider="openai",
+            embed_endpoint=ENDPOINT,
+            embed_api_key_env=KEY_ENV,
+            embed_dim=2,
+            rerank_provider="cohere",
+            rerank_endpoint=ENDPOINT,
+            rerank_api_key_env=KEY_ENV,
+        ),
+        media=MediaCfg(ocr_provider="azure", ocr_endpoint=ENDPOINT, ocr_api_key_env=KEY_ENV),
+    )
+    value = remote.consent_value(built, kind)
+    if kind == "ocr":
+        confirmed = replace(built, media=replace(built.media, ocr_consent=value))
+    elif kind == "embed":
+        confirmed = replace(built, models=replace(built.models, embed_consent=value))
+    else:
+        confirmed = replace(built, models=replace(built.models, rerank_consent=value))
+    paths = Paths.under(tmp_path / "home")
+    config.save(confirmed, paths)
+    guard = remote.consent_guard(config.load(paths), kind)
+    guard()
+
+    config.save(built, paths)
+
+    with pytest.raises(remote.ConsentWithdrawn, match="confirm"):
+        guard()
+
+
 def test_a_confirmation_of_less_does_not_cover_a_model_loaded_to_send_more(
     tmp_path: Path,
 ) -> None:
@@ -594,3 +628,13 @@ def test_a_key_pasted_as_the_variable_name_is_never_echoed(
     with pytest.raises(ModelUnavailable) as caught:
         _client(Server(OK), key_env=key_env)
     assert key_env not in str(caught.value)
+
+
+def test_a_client_that_cannot_be_built_quotes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise ValueError("proxy http://user:MARKER@proxy")
+
+    monkeypatch.setattr(httpx, "Client", refuse)
+    with pytest.raises(remote.ModelUnavailable) as caught:
+        remote.client(ENDPOINT, "", "bearer", guard=None)
+    assert "MARKER" not in "".join(traceback.format_exception(caught.value))

@@ -182,7 +182,8 @@ def text_limit(max_seq_length: int) -> int:
 
 
 _NOT_CONFIRMED: dict[RemoteKind, str] = {
-    "embed": "the remote embedding model is not confirmed for this provider, endpoint and model",
+    "embed": "the remote embedding model is not confirmed for this provider, endpoint and model, "
+    "or for what it would be sent (search queries, each sync's messages)",
     "rerank": "the remote reranker is not confirmed for this provider, endpoint and model",
     "ocr": "remote OCR is not confirmed for this provider and endpoint",
 }

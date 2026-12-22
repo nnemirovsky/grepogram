@@ -248,6 +248,13 @@ to delete `index.db` and sync again, which gives back everything Telegram still 
 every `import:` history for good, since those chats cannot be fetched again. A config this
 version saved also carries a `[research]` section v0.2.0 rejects as an unknown key.
 
+## Upgrading from v0.3.0
+
+Install the new version over the old one, then restart any running `grepogram-mcp`. A config this
+version has saved cannot be loaded by 0.3.0 or older: it holds new `[models]` and `[media]` keys,
+which those versions refuse as unknown, so every command of theirs fails. To go back, delete those
+keys from `config.toml` first.
+
 ## CLI Reference
 
 Global options: `--version`, `--verbose` / `-v` (DEBUG logging). Command output goes to stdout,
@@ -269,9 +276,9 @@ diagnostics and logs to stderr and the log file.
 | `grepogram extract [--budget S] [--retry-failed]` | read text out of the media already stored — photos through OCR, PDF and DOCX attachments — and re-cut the units holding it; a network pass, run after `sync`, resumable; `--retry-failed` queues what an earlier run could not read, and what this build had no extractor for, again. See [Reading Text Out of Media](#reading-text-out-of-media) |
 | `grepogram prune-deleted [--chat X] [--budget S]` | ask Telegram about every indexed message and drop the ones it no longer has, the discussion group of a channel included; about one request per hundred stored messages, so it is run by hand, resumes where it stopped and is never started by a sync |
 | `grepogram recapture-links [--chat X] [--budget S]` | re-read the indexed messages stored without their links — every message an index built before link capture holds — and store their hidden hyperlinks, URL buttons and forward origins, so research sees them; about one request per hundred such messages, run by hand, resumable, and it changes nothing else of a message and moves no sync cursor |
-| `grepogram import <dir> [--chat-title T] [--account NAME]` | index a Telegram Desktop JSON export — one chat's `messages.json` or a whole account's `result.json`, every chat in it — of history this account can no longer open; offline, idempotent, and the chats it creates are marked unavailable so no sync fetches them and no prune offers them. `--chat-title` names the one chat of a single-chat export and is refused for an export holding several, which carry their own titles; `--account` names the account the export was made from, whose private chats and legacy groups it holds |
+| `grepogram import <dir> [--chat-title T] [--account NAME]` | index a Telegram Desktop JSON export — one chat's `messages.json` or a whole account's `result.json`, every chat in it — of history this account can no longer open; asks Telegram nothing (what it adds is embedded as a sync's is, so a confirmed remote embedder may be sent it), idempotent, and the chats it creates are marked unavailable so no sync fetches them and no prune offers them. `--chat-title` names the one chat of a single-chat export and is refused for an export holding several, which carry their own titles; `--account` names the account the export was made from, whose private chats and legacy groups it holds |
 | `grepogram embed [--reembed]` | embed units the dense index does not hold yet; `--reembed` drops every vector and starts over (needed after changing `[models] embed`); refuses while a sync is running. When a remote embedder fails it exits 1 with the units embedded and remaining, and the next run carries on |
-| `grepogram models status [--json]` | the provider, endpoint and model of the embedder, the reranker and photo OCR, and whether each remote one is confirmed |
+| `grepogram models status [--json]` | the provider, endpoint and model of the embedder, the reranker and photo OCR, whether each remote one is confirmed, and whether search queries and what a sync adds are embedded here or by the remote endpoint |
 | `grepogram models remote [--embed] [--rerank] [--ocr] [--json]` | confirm that data may be sent to the remote models the config names; with no kind it covers every one still unconfirmed. It shows what is sent where and asks first (a typed-back code on a terminal, or the summary and a `--confirm` token for an agent). See [Where the Models Run](#where-the-models-run) |
 | `grepogram models local [--embed] [--rerank] [--ocr]` | withdraw that confirmation, every one with no kind; the model stays off until it is confirmed again |
 | `grepogram search <query> …` | search the index, see below |
@@ -446,9 +453,10 @@ machine, and most people should leave it that way. A remote model is worth setti
 - you want photo OCR somewhere other than a Mac.
 
 Each model is switched separately, and a config edit alone sends nothing: a remote model stays off
-until you [confirm it](#confirming-a-remote-model). `grepogram config init` has already written
-every key below into `config.toml`, so change the values there instead of pasting a key a second
-time.
+until you [confirm it](#confirming-a-remote-model). A config created by this version already holds
+every key below, so change the values there. In an older one, add the missing keys under the
+`[models]` or `[media]` header that is already there: a second header or a repeated key is a TOML
+error.
 
 ### Everything on this machine
 
@@ -540,7 +548,8 @@ crosses that network unencrypted unless the network encrypts it, as Tailscale do
 above open both ports to everyone who can reach the machine. TEI takes an `--api-key`; put the same
 key in an environment variable here and name it in `embed_api_key_env` and `rerank_api_key_env`.
 
-A reranker has about five seconds to score `search.rerank_top` units (40), which a server without a GPU
+A reranker has about five seconds to score `search.rerank_top` units (40, or the number of results
+asked for when that is larger), which a server without a GPU
 may not manage. Lower `rerank_top`, or leave the reranker local.
 
 ### Confirming a remote model
@@ -555,16 +564,18 @@ grepogram models local --embed     # withdraw one confirmation; with no kind, al
 
 | model | what a confirmed endpoint is sent |
 |---|---|
-| embedder | the text of every indexed message, private chats and other people's messages included, and every search query. With `query_provider = "local"` it gets no queries; with `sync_embedder = "query"` it gets messages only from `grepogram embed` |
-| reranker | every search query, and the text of the units that search ranks, which can come from any indexed chat, private ones included |
+| embedder | the text of every indexed message, private chats and other people's messages included, each with its date and time and its sender's name (or Telegram id), the names of attached files and any text read out of photos, PDFs and DOCX files. It goes after each sync (including the one the MCP server runs before a search), after an import, during a research run and on `grepogram embed`. Every search query goes too. With `query_provider = "local"` it gets no queries, and a remote reranker still gets every one. With `sync_embedder = "query"` it gets messages only from `grepogram embed` |
+| reranker | every search query, and the text of the units that search ranks, in the same form, which can come from any indexed chat, private ones included |
 | OCR | the photos in every indexed chat, private ones included, as `grepogram extract` reads them |
 
 Chats a [research](#research-finding-chats-you-do-not-index-yet) run adds are indexed like any
 other, so theirs are sent too. [PRIVACY.md](PRIVACY.md#remote-models) lists what each request holds.
 
-The confirmation is bound to the provider, the endpoint URL and the model. Change one of them, or a
-setting that makes the embedder receive more, and the model stops until you confirm again. The key,
-`embed_batch` and a setting that makes it receive less need no new confirmation.
+The confirmation is bound to the provider, the endpoint URL and the model. Change one of them, or let
+the embedder receive queries or each sync's messages when your confirmation did not cover that, and
+the model stops until you confirm again. A confirmation that covered them stays valid while you
+switch them off and on. The key, `embed_batch` and other settings need no new confirmation, even
+when they change how much is sent, as `search.rerank_top` or a new source does.
 
 `models local`, or a change to the provider, endpoint or model, also stops a `sync`, `embed` or
 `extract` that is already running, before its next request. It does not delete what was already
@@ -721,8 +732,8 @@ that already holds vectors, so an endpoint serving other weights under the same 
 
 | what fails | what happens |
 |---|---|
-| the embedder, during a search | one retry, about five seconds in all, then a lexical search with a warning |
-| the reranker, during a search | the same limits, then the fused order with a warning |
+| the embedder, during a search | one retry, about five seconds in all (up to ten when the server stalls in the middle of an answer), then a lexical search with a warning |
+| the reranker, during a search | the same limits, counted apart from the embedder's, then the fused order with a warning |
 | the embedder, during `sync` or `embed` | up to three tries and 30 seconds per request, then the pass stops. Every answered request is stored and the next run embeds the rest. `sync` warns; `embed` exits 1 with the counts |
 | the embedder, a per-minute rate limit during `embed` | `embed` waits as long as the endpoint asks (up to 90 seconds at a time, 15 minutes in all) and goes on |
 | the embedder refuses a text (400, 413, 422) | that unit is left out and counted, the pass goes on, and `embed` exits 1. If the endpoint refuses a one-word probe too, the pass stops |
@@ -1103,7 +1114,7 @@ api_hash = ""
 embed = "BAAI/bge-m3"                  # model id or remote deployment; change → full re-embed
 rerank = "BAAI/bge-reranker-v2-m3"
 device = "auto"                        # auto → mps if available else cpu
-max_seq_length = 512                   # token cap for both models; change → `embed --reembed`
+max_seq_length = 512                   # token cap; remote: 4 chars a token; → `embed --reembed`
 embed_provider = "local"               # local | openai (any OpenAI-compatible /embeddings)
 embed_endpoint = ""                    # e.g. https://res.openai.azure.com/openai/v1
 embed_api_key_env = ""                 # name of the env var holding the key, never the key
@@ -1194,7 +1205,7 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.embed` | sentence-transformers model for the dense index; the model name and vector width are recorded in the index, and a change is refused until `grepogram embed --reembed` |
 | `models.rerank` | sentence-transformers cross-encoder used when `rerank` is on |
 | `models.device` | `auto`, `mps` or `cpu`; on `mps` the weights run in fp16 |
-| `models.max_seq_length` | how many tokens of a unit either model reads; the rest is truncated. Raising it embeds more of a long unit and costs encode time — see [Unit length and the token cap](#how-search-works). Nothing detects a change, so it takes effect on an existing index only after `grepogram embed --reembed` |
+| `models.max_seq_length` | how many tokens of a unit a local model reads; the rest is truncated. A remote model is sent each text cut to four characters for every such token, and its server decides what it reads of that. Raising it embeds more of a long unit and costs encode time — see [Unit length and the token cap](#how-search-works). Nothing detects a change, so it takes effect on an existing index only after `grepogram embed --reembed` |
 | `models.embed_provider`, `models.rerank_provider` | [where each model runs](#where-the-models-run): `local`, or a remote API: `openai` (any OpenAI-compatible `/embeddings`) for the embedder, `cohere`, `tei` or `jev` for the reranker |
 | `models.embed_endpoint`, `models.rerank_endpoint` | base URL of the remote API, required when the provider is not `local`; for the `jev` reranker the full URL (see [Rerankers](#rerankers)). It must be `https://` unless the host is [private](#your-own-server-on-another-machine), and hold no credentials, query string or fragment |
 | `models.embed_api_key_env`, `models.rerank_api_key_env` | the name of the environment variable that holds the key, never the key itself; may be empty only for a private host |
@@ -1203,18 +1214,18 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.embed_send_dimensions` | also send `embed_dim` as `dimensions`, which `text-embedding-3-*` accepts and other models reject |
 | `models.embed_batch` | the most texts sent to a remote embedder in one request. The default, 32, is what a default text-embeddings-inference server accepts (`--max-client-batch-size`); raise it for an endpoint that takes more |
 | `models.embed_consent`, `models.rerank_consent` | the record of your confirmation to use that remote model, written by `grepogram models remote`; do not edit it by hand |
-| `models.query_provider` | what embeds a search query: `same` (the bulk embedder, `embed_provider`) or `local`, a copy of the `embed` model on this machine, so queries never leave it |
+| `models.query_provider` | what embeds a search query: `same` (the bulk embedder, `embed_provider`) or `local`, a copy of the `embed` model on this machine, so the embedder is not sent your queries. A remote reranker still gets every one of them |
 | `models.local_backend` | how that local copy runs: `torch`, or `onnx` (ONNX Runtime on the CPU; needs the `onnx` extra) |
 | `models.onnx_file` | the ONNX file of the `onnx` backend, with its tokenizer beside it: a file in the `embed` repository (`onnx/model.onnx` when empty), or an absolute path to a copy of your own, such as [an int8 one](#a-faster-local-copy-for-queries) |
 | `models.sync_embedder` | who embeds what a sync or an import adds: `bulk` or `query` (the latter needs `query_provider = "local"`) |
 | `search.k` | default number of hits for the CLI |
 | `search.rrf_k` | the constant in `1 / (rrf_k + rank)` |
-| `search.rerank_top` | how many fused candidates the cross-encoder re-scores; each retrieval list is fetched `max(k, rerank_top)` deep |
+| `search.rerank_top` | how many fused candidates the cross-encoder re-scores; `max(k, rerank_top)` of them when more results are asked for, and each retrieval list is fetched that deep |
 | `search.dedup_overlap` | drop a hit when at least this share of its message ids already belongs to a better hit of the same chat; a value above 1.0 disables dedup |
 | `search.reaction_weight` | how much a unit's reactions can raise it after reranking. The cross-encoder's scores are min-max normalised across the candidate set and this much times `log1p(reactions) / (1 + log1p(reactions))` is added, so a well-received message wins a near-tie without a popular unit overtaking a relevant one; `0` switches it off and leaves the reranker's own scores untouched |
 | `search.vec_fanout_max` | a chat filter with up to this many chats runs one KNN per chat (sqlite-vec partition key); above it one KNN over-fetches four times deeper and filters afterwards |
 | `search.auto_sync_after_min` | the MCP `search` tool runs a sync first when the index is older than this many minutes; the CLI only prints a note |
-| `search.auto_sync_budget_s` | the time cap of that automatic sync |
+| `search.auto_sync_budget_s` | the time cap of that automatic sync; a request already under way, or the one-time check of a remote embedder against the stored vectors, can run past it |
 | `units.window_gap_min` | a pause longer than this closes the current window |
 | `units.window_max_msgs`, `units.window_max_chars` | a window also closes at this many messages, or before the message that would take its rendered text past this many characters — a ceiling, so only a single message longer than the whole budget exceeds it |
 | `units.thread_max_msgs` | a reply thread longer than this continues in further units, each repeating the root |
@@ -1291,7 +1302,7 @@ constraints. Vectors are keyed by the unit's rowid, so a re-cut window's old vec
 with the unit and can never resurface. The model name and width are recorded in the index and
 checked before every query.
 
-**Unit length and the token cap.** `models.max_seq_length` (512 by default) is where both
+**Unit length and the token cap.** `models.max_seq_length` (512 by default) is where both local
 models stop reading: everything past it in a unit is dropped before the text is encoded, by the
 embedder and by the cross-encoder alike. The two share one key on purpose — they score the *same*
 unit text, and a cap that let one of them see more of a unit than the other would have the two
@@ -1341,7 +1352,7 @@ two halves.
 **Fusion, rerank, dedup.** The three lists — units by BM25, messages by BM25 mapped to their
 units, units by cosine — are merged with Reciprocal Rank Fusion, `Σ 1 / (rrf_k + rank)`, which
 needs no score calibration between tables: a unit near the top of two lists outranks one found
-by a single list. The fused top `rerank_top` are re-scored by the cross-encoder on
+by a single list. The fused top `max(k, rerank_top)` are re-scored by the cross-encoder on
 `(query, unit text)` and re-sorted. Then near-duplicates go: a hit is dropped when at least
 `dedup_overlap` of its own message ids already belong to a better hit of the same chat, so a
 thread inside a window that ranks higher disappears while a window extending a better-ranked
@@ -1454,7 +1465,7 @@ a session created with `grepogram auth` while the server runs is picked up by it
 | `~/.config/grepogram/config.lock` | cross-process lock around every edit of `config.toml` | 0600 |
 | `~/Library/Application Support/grepogram/sync.lock` | cross-process sync lock | 0600 |
 | `~/Library/Logs/grepogram/grepogram.log` | log, rotated at 5 MB, three old files kept | — |
-| `~/.cache/huggingface/hub/` | the two models, downloaded once | — |
+| `~/.cache/huggingface/hub/` | the models, downloaded once (an ONNX copy you made yourself stays where you put it) | — |
 
 Directories are created with mode 0700. A session file grants full access to its Telegram
 account; treat it like a password and delete it (or terminate the session in Telegram's settings)
@@ -1471,9 +1482,10 @@ By default two kinds of traffic leave the machine: MTProto requests to Telegram 
 accounts — the same ones a client makes when you scroll a chat, plus one download per media file
 while `extract` runs and, once research is enabled, its metadata probes and the joins and admission
 requests you approved — and a single download per model from `huggingface.co` the first time the
-`dense` extra needs one. A research question reaches Telegram only as a global search a session was
+`dense` or `onnx` extra needs one. A research question reaches Telegram only as a global search a session was
 approved for, and the approval says so before it does. macOS Vision reads images on the machine and
-sends nothing anywhere. Message text, extracted text, embeddings, queries and results stay in the
+sends nothing anywhere. Unless you confirmed a remote model, message text, extracted text,
+embeddings, queries and results stay in the
 SQLite file and in your agent's conversation, which for a hosted model such as Claude leaves the
 machine with each request. grepogram itself needs only your Telegram credentials.
 

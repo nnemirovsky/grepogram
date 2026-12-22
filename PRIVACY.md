@@ -64,9 +64,10 @@ Message text does not appear in the log above DEBUG level, and a research invite
 message is never logged above DEBUG. At DEBUG the log can hold more, so share a debug log with
 care.
 
-With the `dense` extra, the embedding and rerank models (`BAAI/bge-m3` and
+With the `dense` or `onnx` extra, the embedding and rerank models (`BAAI/bge-m3` and
 `BAAI/bge-reranker-v2-m3` by default) are cached by Hugging Face in its own cache directory,
-outside grepogram's tree.
+outside grepogram's tree. An ONNX copy you made yourself stays in the directory you put it in until
+you delete it.
 
 The plugin itself stores nothing. Its only active component is a hook that asks for a permission
 prompt before every `research approve`, `accounts rm`, `leave` or `models remote` call runs; it
@@ -105,18 +106,22 @@ server of your own. Each is off until you both set it in `config.toml` and confi
   pieces. Each line of a piece holds the message's date and time, the sender's name (or Telegram id
   when there is no name), the text, the names of attached documents, and any text grepogram read
   out of a photo, PDF or DOCX. Private chats and other people's messages are included; there is no
-  way to leave a chat out except not indexing it. It is sent at each sync, after an import, and on
-  `grepogram embed`. Every search query is sent too.
+  way to leave a chat out except not indexing it. It is sent after each sync (including the one the
+  MCP server runs before a search when the index is stale), after an import, during a research run,
+  and on `grepogram embed`. Every search query is sent too, and a search may send a few stored
+  pieces again, to check that the endpoint matches the stored vectors.
   - With `query_provider = "local"`, queries are embedded on your machine and the embedder does not
     receive them.
   - With `sync_embedder = "query"`, what a sync or an import adds is embedded on your machine.
     `grepogram embed` still sends whatever has no vector yet, and `grepogram embed --reembed` sends
     the whole index again.
 - **Reranker** (`[models] rerank_provider`): every search query, and with it the text of the pieces
-  that search ranks, up to `search.rerank_top` (40 by default), in the form described above. They
+  that search ranks, up to `search.rerank_top` (40 by default), or the number of results asked for
+  when that is larger, in the form described above. They
   can come from any chat the search covers, private ones included. `query_provider` and
   `sync_embedder` change nothing here: with a remote reranker, your queries leave the machine even
-  if they are embedded locally. `--no-rerank` keeps a single search from using it.
+  if they are embedded locally. This holds in every search mode, `--mode lexical` included. Only
+  `--no-rerank` (`rerank=false` over MCP) keeps a single search from using it.
 - **OCR** (`[media] ocr_provider`): the image itself of each photo `grepogram extract` reads, in any
   indexed chat, private ones and other people's photos included. No message text, chat name or
   sender goes with it. PDF and DOCX files are always read on your machine.
@@ -132,8 +137,12 @@ text leaves your machine for a model only when you run `grepogram embed`, and qu
 
 **What the confirmation covers.** It is stored in `config.toml` as a fingerprint of the provider,
 the endpoint URL and the model, and for the embedder of whether it receives queries and each sync's
-messages. Change the provider, the endpoint or the model, or a setting so that more is sent, and the
-model stops until you confirm again. The fingerprint is not a signature and not proof that a person
+messages. Change the provider, the endpoint or the model, or let the embedder receive queries or
+each sync's messages when your confirmation did not cover that, and the model stops until you
+confirm again. A confirmation that covered them stays valid while you switch them off and on;
+`grepogram models local` ends it. Other settings, such as `search.rerank_top`,
+`models.max_seq_length`, `media.max_download_mb` or a new source, change how much is sent without a
+new confirmation. The fingerprint is not a signature and not proof that a person
 agreed: any program that can edit `config.toml` can compute and write it. For an agent the human
 gate is its own permission prompt, which the plugin's hook, where installed, raises for
 `models remote`.

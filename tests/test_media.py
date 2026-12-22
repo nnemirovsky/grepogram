@@ -1889,3 +1889,42 @@ async def test_a_confirmation_withdrawn_between_photos_stops_the_pass(
     assert (report.extracted, report.remaining) == (1, 0)
     [warning] = report.warnings
     assert "confirmation was withdrawn" in warning and "models remote --ocr" in warning
+
+
+@pytest.mark.parametrize(
+    ("ocr", "pending", "warned"), [(True, True, True), (True, False, False), (False, True, False)]
+)
+async def test_vision_stands_in_for_azure_and_says_so_while_photos_wait(
+    conn: sqlite3.Connection,
+    scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ocr: bool,
+    pending: bool,
+    warned: bool,
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    if not pending:
+        conn.execute("UPDATE messages SET media_state = ?", (db.MEDIA_EXTRACTED,))
+    cfg = _azure(monkeypatch, confirmed=False)
+    cfg = dataclasses.replace(cfg, media=dataclasses.replace(cfg.media, ocr=ocr))
+    monkeypatch.setattr(extract, "_ocr_unavailable", lambda: None)
+    monkeypatch.setattr(extract, "ocr_image", lambda path: "read by Vision")
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+
+    assert report.extracted == (2 if ocr and pending else 0)
+    assert any("macOS Vision instead" in w for w in report.warnings) is warned
+
+
+async def test_photos_held_while_azure_was_off_limits_are_queued_again_when_ocr_is_off(
+    conn: sqlite3.Connection, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _photos(conn, CHAT_ID)
+    cfg = _azure(monkeypatch, confirmed=False)
+    await media.run(conn, {DEFAULT_ACCOUNT: client}, cfg, SyncBudget())
+    assert set(_states(conn).values()) == {db.MEDIA_DISABLED}
+    _service(monkeypatch, _accepted(), _read_as("text"), _accepted(), _read_as("text"))
+
+    report = await media.run(conn, {DEFAULT_ACCOUNT: client}, _azure(monkeypatch), SyncBudget())
+
+    assert (report.requeued, report.extracted) == (2, 2)

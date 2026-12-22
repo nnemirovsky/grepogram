@@ -47,6 +47,7 @@ from grepogram.models import (
     Config,
     MediaReport,
     MessageRow,
+    ModelsCfg,
     PinReport,
     PruneReport,
     RecaptureReport,
@@ -2846,6 +2847,38 @@ ocr_api_key_env = "OCR_KEY"
 """
 
 
+def split_embedders_home(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    """The fixture chats embedded, a confirmed remote bulk embedder and a local query one;
+    returns what reaches the endpoint."""
+    paths = Paths.from_env()
+    paths.ensure_dirs()
+    monkeypatch.setenv("EMBED_KEY", "test-key-value")
+    models = ModelsCfg(
+        embed="fake",
+        embed_provider="openai",
+        embed_endpoint="https://embed.example.com/v1",
+        embed_api_key_env="EMBED_KEY",
+        embed_dim=FakeEmbedder().dim,
+        query_provider="local",
+    )
+    cfg = Config(models=models)
+    consent = remote.consent_value(cfg, "embed")
+    config.save(replace(cfg, models=replace(models, embed_consent=consent)), paths)
+    _loaded_home(embedded=True)
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(
+        embed,
+        "load_embedder",
+        lambda c: embed.OpenAIEmbedder(c, transport=httpx.MockTransport(handle)),
+    )
+    return sent
+
+
 def _remote_home(tmp_home: Path, text: str = REMOTE_MODELS) -> Paths:
     (tmp_home / "config.toml").write_text(text, encoding="utf-8")
     paths = Paths.from_env()
@@ -2904,7 +2937,7 @@ def test_models_remote_without_a_terminal_asks_for_a_token_and_changes_nothing(
         "private chats and other people's messages included",
         "every search query",
         "research run",
-        "a full re-embed would send 0 units, 0 characters now",
+        "the index holds 0 units, 0 characters now; a full re-embed sends",
         "extract --retry-failed",
     ):
         assert shown in result.stdout
@@ -3074,8 +3107,8 @@ def test_models_status_never_prints_the_endpoint_of_a_local_model(tmp_home: Path
 @pytest.mark.parametrize(
     "extra, queries, sync_line",
     [
-        ("", True, "at each sync"),
-        ('query_provider = "local"\n', False, "at each sync"),
+        ("", True, "after each sync"),
+        ('query_provider = "local"\n', False, "after each sync"),
         ('query_provider = "local"\nsync_embedder = "query"\n', False, "not sent then"),
     ],
 )
@@ -3089,7 +3122,8 @@ def test_models_remote_names_what_the_embedder_is_sent(
     result = runner.invoke(cli.app, ["models", "remote", "--embed"])
 
     assert result.exit_code == cli.CONFIRM_EXIT, result.output
-    assert ("every search query" in result.stdout) is queries
+    assert ("      - every search query;" in result.stdout) is queries
+    assert ("does not send:\n      - search queries" in result.stdout) is not queries
     assert sync_line in result.stdout
 
 
@@ -3303,3 +3337,167 @@ def test_embed_fails_when_the_endpoint_refused_a_unit(
 
     assert result.exit_code == 1
     assert "embedded 0 units, 1 remain" in result.stderr
+
+
+_UNIT_PARTS = (
+    "each with its date and time and its sender's name (or Telegram id), the names of attached "
+    "files and any text read out of photos, PDFs and DOCX files"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "sends"),
+    [
+        (
+            "embed",
+            [
+                "the text of every indexed message, private chats and other people's messages "
+                f"included, {_UNIT_PARTS} (after each sync, including the one the MCP server runs "
+                "before a search when the index is stale, after an import, in a research run and "
+                "on `grepogram embed`)",
+                "every search query; a search may also send a few stored messages, to check the "
+                "endpoint against the stored vectors",
+            ],
+        ),
+        (
+            "rerank",
+            [
+                "every search query, in every search mode, unless that search turns reranking off",
+                "the text of the messages each search ranks, which can be any indexed message, "
+                f"private chats and other people's messages included, {_UNIT_PARTS}",
+            ],
+        ),
+        (
+            "ocr",
+            [
+                "the image of each photo `grepogram extract` reads, in any indexed chat, private "
+                "chats and other people's photos included"
+            ],
+        ),
+    ],
+)
+def test_models_remote_summary_of_one_kind_names_all_it_sends(
+    tmp_home: Path, kind: str, sends: list[str]
+) -> None:
+    _remote_home(tmp_home)
+
+    result = runner.invoke(cli.app, ["models", "remote", f"--{kind}"])
+
+    assert result.exit_code == cli.CONFIRM_EXIT, result.output
+    shown = result.stdout.split("    sends:\n")[1].split("chats that a research run")[0]
+    assert shown == "".join(f"      - {sent}\n" for sent in sends)
+    assert (
+        "chats that a research run adds are indexed like any other, so theirs are sent too\n"
+        "PRIVACY.md lists exactly what each model receives\n"
+    ) in result.stdout
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_models_remote_embed_says_a_remote_reranker_gets_queries(
+    tmp_home: Path, confirmed: bool
+) -> None:
+    paths = _remote_home(tmp_home)
+    text = paths.config_file.read_text().replace(
+        "[models]\n", '[models]\nquery_provider = "local"\n'
+    )
+    paths.config_file.write_text(text)
+    if confirmed:
+        _, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--rerank"]))
+        assert runner.invoke(cli.app, _argv(command)).exit_code == 0
+
+    result = runner.invoke(cli.app, ["models", "remote", "--embed"])
+
+    state = "confirmed" if confirmed else "not confirmed yet"
+    assert f"the reranker at rerank.example.com is remote and {state}: once" in result.stdout
+
+
+def test_models_remote_neutralises_control_characters(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home)
+    text = paths.config_file.read_text().replace(
+        "[models]\n", '[models]\nembed = "m\\u001b[2K\\rspoof"\n'
+    )
+    paths.config_file.write_text(text)
+
+    for args in (["models", "remote", "--embed"], ["models", "status"]):
+        result = runner.invoke(cli.app, args)
+        assert "spoof" in result.stdout, result.output
+        assert "\x1b" not in result.stdout and "\r" not in result.stdout
+
+
+def test_models_remote_checks_the_token_against_the_config_under_the_lock(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _remote_home(tmp_home)
+    token, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--embed"]))
+    real = config.update
+
+    def edited_first(*args: Any) -> Any:
+        text = REMOTE_MODELS.replace("embed.example.com", "other.example.com")
+        paths.config_file.write_text(text, encoding="utf-8")
+        return real(*args)
+
+    monkeypatch.setattr(config, "update", edited_first)
+
+    result = runner.invoke(cli.app, _argv(command))
+
+    fresh, _ = _confirmation(result)
+    assert fresh != token and "https://other.example.com/v1" in result.stdout
+    assert _confirmed_kinds(paths) == []
+
+
+def test_models_local_withdraws_a_model_whose_provider_is_back_to_local(tmp_home: Path) -> None:
+    paths = _remote_home(tmp_home)
+    _, command = _confirmation(runner.invoke(cli.app, ["models", "remote", "--embed"]))
+    assert runner.invoke(cli.app, _argv(command)).exit_code == 0
+    confirmed = paths.config_file.read_text()
+    paths.config_file.write_text(
+        confirmed.replace('embed_provider = "openai"', 'embed_provider = "local"')
+    )
+
+    assert runner.invoke(cli.app, ["models", "local"]).exit_code == 0
+    paths.config_file.write_text(
+        paths.config_file.read_text().replace(
+            'embed_provider = "local"', 'embed_provider = "openai"'
+        )
+    )
+
+    assert not remote.confirmed(config.load(paths), "embed")
+
+
+@pytest.mark.parametrize(
+    ("extra", "queries", "synced"),
+    [
+        ("", "remote", "remote"),
+        ('query_provider = "local"\n', "local", "remote"),
+        ('query_provider = "local"\nsync_embedder = "query"\n', "local", "local"),
+    ],
+)
+def test_models_status_says_who_embeds_queries_and_syncs(
+    tmp_home: Path, extra: str, queries: str, synced: str
+) -> None:
+    paths = _remote_home(tmp_home)
+    paths.config_file.write_text(
+        paths.config_file.read_text().replace("[models]\n", f"[models]\n{extra}")
+    )
+
+    document = json.loads(runner.invoke(cli.app, ["models", "status", "--json"]).stdout)
+    table = runner.invoke(cli.app, ["models", "status"]).stdout
+
+    assert document["embed"]["queries_embedded_by"] == queries
+    assert document["embed"]["sync_embedded_by"] == synced
+    who = {"remote": "the remote endpoint, not confirmed, so not at all", "local": "this machine"}
+    assert f"search queries are embedded by: {who[queries]}\n" in table
+    assert f"what a sync adds is embedded by: {who[synced]}\n" in table
+
+
+def test_cli_search_embeds_the_query_with_the_query_embedder(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = split_embedders_home(monkeypatch)
+
+    result = runner.invoke(cli.app, ["search", "--json", "--no-rerank", "--", "Recoleta"])
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert document["hits"] and document["warnings"] == []
+    assert sent == []

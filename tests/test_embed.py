@@ -818,10 +818,28 @@ def test_the_query_settings_follow_both_sides_and_the_onnx_file(tmp_path: Path) 
     file.write_bytes(b"one")
     models = replace(LOCAL_ONNX.models, onnx_file=str(file))
     first = embed.parity_settings(Config(models=models))
-    for changes in ({"embed_provider": "openai"}, {"max_seq_length": 64}, {"onnx_file": ""}):
-        assert embed.parity_settings(Config(models=replace(models, **changes))) != first
     file.write_bytes(b"another")
     assert embed.parity_settings(Config(models=models)) != first
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"embed": "another"},
+        {"device": "cpu"},
+        {"max_seq_length": 64},
+        {"local_backend": "torch"},
+        {"onnx_file": "other.onnx"},
+        {"embed_provider": "openai"},
+        {"embed_endpoint": "https://other.example.com/v1"},
+        {"embed_dim": 8},
+        {"embed_send_dimensions": True},
+    ],
+    ids=lambda changes: next(iter(changes)),
+)
+def test_the_query_settings_follow_every_field(changes: dict[str, Any]) -> None:
+    changed = Config(models=replace(LOCAL_ONNX.models, **changes))
+    assert embed.parity_settings(changed) != embed.parity_settings(LOCAL_ONNX)
 
 
 class _Node:
@@ -843,7 +861,11 @@ class _Tensor:
         return self.rows
 
 
-def _onnx_modules(monkeypatch: pytest.MonkeyPatch, calls: list[Any]) -> None:
+def _onnx_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[Any],
+    outputs: tuple[str, ...] = ("token_embeddings",),
+) -> None:
     class Session:
         def __init__(self, path: str, providers: list[str]) -> None:
             calls.append(("session", path, providers))
@@ -852,7 +874,7 @@ def _onnx_modules(monkeypatch: pytest.MonkeyPatch, calls: list[Any]) -> None:
             return [_Node("input_ids")]
 
         def get_outputs(self) -> list[_Node]:
-            return [_Node("token_embeddings")]
+            return [_Node(name) for name in outputs]
 
         def run(self, names: list[str], feed: dict[str, Any]) -> list[_Tensor]:
             calls.append(("run", names, sorted(feed)))
@@ -862,7 +884,12 @@ def _onnx_modules(monkeypatch: pytest.MonkeyPatch, calls: list[Any]) -> None:
         @staticmethod
         def from_pretrained(path: str, local_files_only: bool) -> Callable[..., dict[str, Any]]:
             calls.append(("tokenizer", path, local_files_only))
-            return lambda texts, **kwargs: {"input_ids": texts, "token_type_ids": texts}
+
+            def encode(texts: list[str], **kwargs: Any) -> dict[str, Any]:
+                calls.append(("encode", kwargs))
+                return {"input_ids": texts, "token_type_ids": texts}
+
+            return encode
 
     runtime = types.ModuleType("onnxruntime")
     runtime.InferenceSession = Session  # type: ignore[attr-defined]
@@ -995,3 +1022,45 @@ def test_onnx_asks_for_a_folder_for_a_repository_file(monkeypatch: pytest.Monkey
     monkeypatch.setitem(sys.modules, "huggingface_hub", types.ModuleType("huggingface_hub"))
     with pytest.raises(ModelUnavailable, match="absolute path"):
         embed.onnx_location("org/model", "model.onnx", local=True)
+
+
+@pytest.mark.usefixtures("key")
+def test_openai_sends_the_key_the_way_embed_auth_says() -> None:
+    endpoint = Endpoint()
+    cfg = replace(CONFIRMED, models=replace(CONFIRMED.models, embed_auth="api-key"))
+    endpoint.embedder(cfg).embed_query("hello")
+    assert endpoint.requests[0].headers["api-key"] == KEY
+    assert "Authorization" not in endpoint.requests[0].headers
+
+
+def test_onnx_truncates_and_takes_the_sentence_embedding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[Any] = []
+    _onnx_modules(monkeypatch, calls, outputs=("token_embeddings", "sentence_embedding"))
+    file = tmp_path / "model.onnx"
+    file.touch()
+    embed.OnnxEmbedder("BAAI/bge-m3", str(file), 77).embed(["a"])
+    assert ("encode", {"truncation": True, "max_length": 77}) in [
+        (name, {key: rest[0][key] for key in ("truncation", "max_length")})
+        for name, *rest in calls
+        if name == "encode"
+    ]
+    assert calls[-1][:2] == ("run", ["sentence_embedding"])
+
+
+def test_the_loader_hands_onnx_the_configured_file_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GREPOGRAM_FAKE_MODELS", raising=False)
+    built: list[tuple[Any, ...]] = []
+
+    class Onnx(FakeEmbedder):
+        def __init__(self, *args: Any) -> None:
+            super().__init__()
+            built.append(args)
+
+    monkeypatch.setattr(embed, "OnnxEmbedder", Onnx)
+    models = replace(LOCAL_ONNX.models, onnx_file="int8/model.onnx", max_seq_length=77)
+    embed.load_query_embedder(Config(models=models))
+    assert built == [(models.embed, "int8/model.onnx", 77)]
