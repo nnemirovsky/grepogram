@@ -251,19 +251,19 @@ Validation, in `config.from_dict`:
 - Modify: `grepogram/models.py`
 - Modify: `grepogram/config.py`
 - Create: `grepogram/remote.py` (only `is_private_host` here)
-- Modify: `tests/test_config.py`
+- Modify: `tests/test_config.py`, `README.md` (the config block and key table, which tests pin to `TEMPLATE`)
 
-- [ ] add the keys above to `ModelsCfg` and `MediaCfg`, providers typed as `Literal`s in
+- [x] add the keys above to `ModelsCfg` and `MediaCfg`, providers typed as `Literal`s in
   `models.py` (`EmbedProvider`, `RerankProvider`, `RemoteAuth`, `OcrProvider`)
-- [ ] teach `config._checked` `Literal` fields (`typing.get_origin` / `get_args`): a `str`
+- [x] teach `config._checked` `Literal` fields (`typing.get_origin` / `get_args`): a `str`
   among the allowed values, else `ConfigError` listing them
-- [ ] `remote.is_private_host(url)` (loopback, single-label, `*.ts.net`, `100.64.0.0/10`,
+- [x] `remote.is_private_host(url)` (loopback, single-label, `*.ts.net`, `100.64.0.0/10`,
   RFC 1918) and the validation rules above in `from_dict`
-- [ ] add the keys, commented, to `TEMPLATE`; a config without them loads as today
-- [ ] write tests: defaults round-trip, every provider parses, `save` → `load` keeps the keys
-- [ ] write tests: unknown provider, missing endpoint, public `http://`, public host without a
+- [x] add the keys, commented, to `TEMPLATE`; a config without them loads as today
+- [x] write tests: defaults round-trip, every provider parses, `save` → `load` keeps the keys
+- [x] write tests: unknown provider, missing endpoint, public `http://`, public host without a
   key, private hosts of every kind accepted without a key, `embed_dim <= 0`
-- [ ] run tests - must pass before next task
+- [x] run tests - must pass before next task
 
 ### Task 2: Shared HTTP layer
 

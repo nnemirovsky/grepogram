@@ -18,7 +18,8 @@ import os
 import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, get_type_hints
+from typing import Any, Literal, get_args, get_origin, get_type_hints
+from urllib.parse import urlsplit
 
 import tomli_w
 
@@ -40,6 +41,7 @@ from grepogram.models import (
     is_account_name,
 )
 from grepogram.paths import PRIVATE_FILE_MODE, FileLock, Paths
+from grepogram.remote import is_private_host
 from grepogram.tg import auth_command
 
 TEMPLATE = """\
@@ -48,10 +50,22 @@ api_id = 0                             # create an app at https://my.telegram.or
 api_hash = ""
 
 [models]
-embed = "BAAI/bge-m3"                  # sentence-transformers id; change → full re-embed
+embed = "BAAI/bge-m3"                  # model id or remote deployment; change → full re-embed
 rerank = "BAAI/bge-reranker-v2-m3"
 device = "auto"                        # auto → mps if available else cpu
 max_seq_length = 512                   # token cap for both models; change → `embed --reembed`
+embed_provider = "local"               # local | openai (any OpenAI-compatible /embeddings)
+embed_endpoint = ""                    # e.g. https://res.openai.azure.com/openai/v1
+embed_api_key_env = ""                 # name of the env var holding the key, never the key
+embed_auth = "bearer"                  # bearer | api-key
+embed_dim = 0                          # vector width; required for a remote embedder
+embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
+embed_consent = ""                     # written by `grepogram models remote`, never by hand
+rerank_provider = "local"              # local | cohere | tei | jev
+rerank_endpoint = ""
+rerank_api_key_env = ""
+rerank_auth = "bearer"
+rerank_consent = ""                    # written by `grepogram models remote`, never by hand
 
 [search]
 k = 10
@@ -78,6 +92,10 @@ enabled = true                         # master switch for the extraction pass
 ocr = true                             # photos through macOS Vision (the `media` extra)
 documents = true                       # pdf and docx
 max_download_mb = 20                   # anything larger is skipped, never downloaded
+ocr_provider = "local"                 # local (macOS Vision) | azure (Document Intelligence)
+ocr_endpoint = ""
+ocr_api_key_env = ""
+ocr_consent = ""                       # written by `grepogram models remote`, never by hand
 
 [research]
 enabled = false                        # research tools refuse until this is true
@@ -123,6 +141,10 @@ _NON_NEGATIVE_KEYS = frozenset({"research.paid_stars_max"})
 
 UNKNOWN_SECTION_HINT = (
     f"known sections: {', '.join(f'[{name}]' for name in _SECTIONS)}, [[accounts]] and [[sources]]"
+)
+PRIVATE_HOST_HINT = (
+    "only a private host may do without https:// and a key: loopback, a single-label name, "
+    "*.ts.net, 100.64.0.0/10 or an RFC 1918 address"
 )
 RESERVED_ACCOUNT_HINT = (
     f"{DEFAULT_ACCOUNT!r} is the implicit account `grepogram auth` signs in; a source without "
@@ -198,13 +220,16 @@ def from_dict(raw: dict[str, Any]) -> Config:
             raise ConfigError(f"unknown key: {key}", UNKNOWN_SECTION_HINT)
     accounts = _accounts(raw.get("accounts", []))
     known = frozenset((DEFAULT_ACCOUNT, *(account.name for account in accounts)))
+    models = _section(ModelsCfg, raw, "models")
+    media = _section(MediaCfg, raw, "media")
+    _check_remote(models, media)
     return Config(
         telegram=_section(TelegramCfg, raw, "telegram"),
-        models=_section(ModelsCfg, raw, "models"),
+        models=models,
         search=_section(SearchCfg, raw, "search"),
         units=_section(UnitsCfg, raw, "units"),
         sync=_section(SyncCfg, raw, "sync"),
-        media=_section(MediaCfg, raw, "media"),
+        media=media,
         research=_section(ResearchCfg, raw, "research"),
         accounts=accounts,
         sources=_sources(raw.get("sources", []), known),
@@ -332,7 +357,56 @@ def _section[
     return cls(**kwargs)
 
 
-def _checked(value: object, expected: type, key: str) -> object:
+def _check_remote(models: ModelsCfg, media: MediaCfg) -> None:
+    """Refuse a remote model that could not be called, or not safely; a ``local`` provider
+    leaves its remote settings unread, so they are not checked either."""
+    if models.embed_provider != "local":
+        _check_endpoint("models.embed", models.embed_endpoint, models.embed_api_key_env)
+        if models.embed_dim < 1:
+            raise ConfigError(
+                f"invalid value for models.embed_dim: expected a positive int, "
+                f"got {models.embed_dim}",
+                "a remote embedder needs the vector width of its model",
+            )
+    if models.rerank_provider != "local":
+        _check_endpoint("models.rerank", models.rerank_endpoint, models.rerank_api_key_env)
+    if media.ocr_provider != "local":
+        _check_endpoint("media.ocr", media.ocr_endpoint, media.ocr_api_key_env)
+
+
+def _check_endpoint(prefix: str, endpoint: str, api_key_env: str) -> None:
+    """The endpoint of the remote model whose keys start with ``prefix``: an http(s) URL, and
+    for a host that is not private (:func:`grepogram.remote.is_private_host`) https and a key."""
+    where = f"{prefix}_endpoint"
+    if not endpoint:
+        raise ConfigError(f"{where} is missing", f"{prefix}_provider is remote and needs a URL")
+    try:
+        url = urlsplit(endpoint)
+        valid = url.scheme in ("http", "https") and bool(url.hostname) and url.port != 0
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ConfigError(f"invalid value for {where}: expected an http:// or https:// URL")
+    if is_private_host(endpoint):
+        return
+    if url.scheme != "https":
+        raise ConfigError(
+            f"invalid value for {where}: {url.hostname} needs https://", PRIVATE_HOST_HINT
+        )
+    if not api_key_env:
+        raise ConfigError(
+            f"{prefix}_api_key_env is missing: {url.hostname} needs a key", PRIVATE_HOST_HINT
+        )
+
+
+def _checked(value: object, expected: Any, key: str) -> object:
+    if get_origin(expected) is Literal:
+        allowed = get_args(expected)
+        if not isinstance(value, str) or value not in allowed:
+            raise ConfigError(
+                f"invalid value for {key}: expected one of {', '.join(allowed)}, got {value!r}"
+            )
+        return value
     if expected is bool:
         ok = isinstance(value, bool)
     elif expected is int:

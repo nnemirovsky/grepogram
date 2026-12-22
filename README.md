@@ -782,10 +782,22 @@ api_id = 0                             # create an app at https://my.telegram.or
 api_hash = ""
 
 [models]
-embed = "BAAI/bge-m3"                  # sentence-transformers id; change → full re-embed
+embed = "BAAI/bge-m3"                  # model id or remote deployment; change → full re-embed
 rerank = "BAAI/bge-reranker-v2-m3"
 device = "auto"                        # auto → mps if available else cpu
 max_seq_length = 512                   # token cap for both models; change → `embed --reembed`
+embed_provider = "local"               # local | openai (any OpenAI-compatible /embeddings)
+embed_endpoint = ""                    # e.g. https://res.openai.azure.com/openai/v1
+embed_api_key_env = ""                 # name of the env var holding the key, never the key
+embed_auth = "bearer"                  # bearer | api-key
+embed_dim = 0                          # vector width; required for a remote embedder
+embed_send_dimensions = false          # send `dimensions` (text-embedding-3-*); others reject it
+embed_consent = ""                     # written by `grepogram models remote`, never by hand
+rerank_provider = "local"              # local | cohere | tei | jev
+rerank_endpoint = ""
+rerank_api_key_env = ""
+rerank_auth = "bearer"
+rerank_consent = ""                    # written by `grepogram models remote`, never by hand
 
 [search]
 k = 10
@@ -812,6 +824,10 @@ enabled = true                         # master switch for the extraction pass
 ocr = true                             # photos through macOS Vision (the `media` extra)
 documents = true                       # pdf and docx
 max_download_mb = 20                   # anything larger is skipped, never downloaded
+ocr_provider = "local"                 # local (macOS Vision) | azure (Document Intelligence)
+ocr_endpoint = ""
+ocr_api_key_env = ""
+ocr_consent = ""                       # written by `grepogram models remote`, never by hand
 
 [research]
 enabled = false                        # research tools refuse until this is true
@@ -853,6 +869,13 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.rerank` | sentence-transformers cross-encoder used when `rerank` is on |
 | `models.device` | `auto`, `mps` or `cpu`; on `mps` the weights run in fp16 |
 | `models.max_seq_length` | how many tokens of a unit either model reads; the rest is truncated. Raising it embeds more of a long unit and costs encode time — see [Unit length and the token cap](#how-search-works). Nothing detects a change, so it takes effect on an existing index only after `grepogram embed --reembed` |
+| `models.embed_provider`, `models.rerank_provider` | where each model runs: `local`, or a remote API: `openai` (any OpenAI-compatible `/embeddings`) for the embedder, `cohere`, `tei` or `jev` for the reranker |
+| `models.embed_endpoint`, `models.rerank_endpoint` | base URL of the remote API, required when the provider is not `local`. It must be `https://` unless the host is private: loopback, a single-label name such as a compose service, `*.ts.net`, a Tailscale address (`100.64.0.0/10`) or an RFC 1918 one |
+| `models.embed_api_key_env`, `models.rerank_api_key_env` | the name of the environment variable that holds the key, never the key itself; may be empty only for a private host |
+| `models.embed_auth`, `models.rerank_auth` | how the key is sent: `bearer` (`Authorization: Bearer`) or `api-key` (an `api-key` header) |
+| `models.embed_dim` | vector width of a remote embedder, required for one; the local model knows its own |
+| `models.embed_send_dimensions` | also send `embed_dim` as `dimensions`, which `text-embedding-3-*` accepts and other models reject |
+| `models.embed_consent`, `models.rerank_consent` | the record of your confirmation to use that remote model, written by `grepogram models remote`; do not edit it by hand |
 | `search.k` | default number of hits for the CLI |
 | `search.rrf_k` | the constant in `1 / (rrf_k + rank)` |
 | `search.rerank_top` | how many fused candidates the cross-encoder re-scores; each retrieval list is fetched `max(k, rerank_top)` deep |
@@ -870,6 +893,8 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `media.ocr` | read text off photos with macOS Vision; needs the `media` extra and a Mac, and is simply unavailable elsewhere |
 | `media.documents` | read text out of PDF and DOCX attachments; needs the `media` extra |
 | `media.max_download_mb` | a file Telegram reports as larger than this is skipped without being downloaded |
+| `media.ocr_provider` | who reads photos: `local` (macOS Vision) or `azure` (Azure AI Document Intelligence) |
+| `media.ocr_endpoint`, `media.ocr_api_key_env`, `media.ocr_consent` | the endpoint, the key's environment variable and the recorded confirmation of remote OCR, on the same terms as the `models.*` ones |
 | `research.enabled` | research (discovering chats you do not index yet, from a question and seed chats) is off until this is `true`; every research command and tool refuses while it is off, and ordinary search never widens what it reads |
 | `research.chat_search` | let discovery ask Telegram's own chat search (`contacts.search`) for public chats by name; still needs a `global_search` approval in the session, whose text says the query leaves this machine |
 | `research.post_search` | the same for Telegram's public-post search (`channels.searchPosts`), which has a small free daily quota |

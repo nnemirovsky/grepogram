@@ -80,6 +80,15 @@ ProbeResult = Literal["probed", "unavailable", "unresolvable"]
 invite, a banned account, no such username); or this account holds nothing that addresses it
 (a private chat known only by its id), so nothing was asked and nothing is guessed."""
 
+EmbedProvider = Literal["local", "openai"]
+"""Where the embedder runs: on this machine, or behind an OpenAI-compatible ``/embeddings``."""
+RerankProvider = Literal["local", "cohere", "tei", "jev"]
+"""Where the reranker runs: on this machine, or behind one of three ``/rerank``-like APIs."""
+OcrProvider = Literal["local", "azure"]
+"""Who reads text off photos: macOS Vision, or Azure AI Document Intelligence."""
+RemoteAuth = Literal["bearer", "api-key"]
+"""How a remote model is sent its key: ``Authorization: Bearer`` or an ``api-key`` header."""
+
 
 DEFAULT_ACCOUNT = "default"
 """The implicit account: always present, signed in by ``grepogram auth``, session in
@@ -102,12 +111,34 @@ class TelegramCfg:
 
 @dataclass(frozen=True, slots=True)
 class ModelsCfg:
+    """Which models embed and rerank, and where each of them runs.
+
+    ``embed`` and ``rerank`` are model ids whichever provider serves them. The ``*_endpoint``,
+    ``*_api_key_env`` (the *name* of the environment variable, never the key) and ``*_auth``
+    settings are read only when the provider is remote, and :func:`grepogram.config.from_dict`
+    checks them only then. A ``*_consent`` value is the fingerprint of what the user confirmed;
+    a remote model whose fingerprint does not match stays off.
+    """
+
     embed: str = "BAAI/bge-m3"
     rerank: str = "BAAI/bge-reranker-v2-m3"
     device: str = "auto"
     max_seq_length: int = 512
     """Token cap both models truncate at: a longer unit is embedded and reranked only up to it.
     Changing it re-embeds nothing by itself — ``grepogram embed --reembed`` does."""
+    embed_provider: EmbedProvider = "local"
+    embed_endpoint: str = ""
+    embed_api_key_env: str = ""
+    embed_auth: RemoteAuth = "bearer"
+    embed_dim: int = 0
+    """Vector width of a remote embedder, which is never asked for it; a local one knows."""
+    embed_send_dimensions: bool = False
+    embed_consent: str = ""
+    rerank_provider: RerankProvider = "local"
+    rerank_endpoint: str = ""
+    rerank_api_key_env: str = ""
+    rerank_auth: RemoteAuth = "bearer"
+    rerank_consent: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,13 +183,18 @@ class MediaCfg:
     ``enabled`` switches the whole pass off; ``ocr`` and ``documents`` switch one kind of
     extractor off, which parks that media at ``db.MEDIA_DISABLED`` instead of re-reading it on
     every pass. ``max_download_mb`` is checked against the size Telegram reports before anything
-    is fetched, so an oversized file costs no traffic at all.
+    is fetched, so an oversized file costs no traffic at all. The ``ocr_*`` settings say where
+    photos are read, on the terms :class:`ModelsCfg` sets for its own remote models.
     """
 
     enabled: bool = True
     ocr: bool = True
     documents: bool = True
     max_download_mb: int = 20
+    ocr_provider: OcrProvider = "local"
+    ocr_endpoint: str = ""
+    ocr_api_key_env: str = ""
+    ocr_consent: str = ""
 
 
 def _limit(default: int, ceiling: int) -> Any:
