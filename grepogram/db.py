@@ -32,6 +32,7 @@ import sqlite3
 import struct
 import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -555,9 +556,9 @@ def connect(target: Paths | str) -> Connection:
         database, check_same_thread=False, isolation_level=None, factory=Connection
     )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    _enable_wal(conn)
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.enable_load_extension(True)
     try:
@@ -565,6 +566,23 @@ def connect(target: Paths | str) -> Connection:
     finally:
         conn.enable_load_extension(False)
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL, waiting out another process that is opening the same new file.
+
+    The switch needs the file to itself, and SQLite answers ``database is locked`` at once
+    instead of calling the busy handler, so the wait is here.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or time.monotonic() > deadline:
+                raise
+        time.sleep(0.02)
 
 
 @contextmanager
@@ -685,6 +703,15 @@ def migrate(conn: sqlite3.Connection) -> int:
     mis-keyed step is a bug here, and an empty database stamped at the head while every existing
     one is turned away would hide it.
     """
+    if schema_version(conn) == SCHEMA_VERSION:
+        return SCHEMA_VERSION
+    # two processes may open one index at once: the version that decides is read under the write
+    # lock of the transaction that applies the steps, so the second finds the first one's work
+    with transaction(conn):
+        return _migrate_locked(conn)
+
+
+def _migrate_locked(conn: sqlite3.Connection) -> int:
     current = schema_version(conn)
     if current == SCHEMA_VERSION:
         return current
@@ -702,11 +729,10 @@ def migrate(conn: sqlite3.Connection) -> int:
         # one transaction for the schema and the stamp: a crash between them would leave a
         # fresh index with the full schema and no `unit_recipe`, which reads as a v0.1.1 index
         # and costs the first sync a full re-cut and re-embed of the units it just cut correctly
-        with transaction(conn):
-            version = _apply(
-                conn, [MIGRATIONS[version] for version in range(BASE_VERSION, SCHEMA_VERSION + 1)]
-            )
-            _stamp_unit_recipe(conn)
+        version = _apply(
+            conn, [MIGRATIONS[version] for version in range(BASE_VERSION, SCHEMA_VERSION + 1)]
+        )
+        _stamp_unit_recipe(conn)
         return version
     if current > SCHEMA_VERSION:
         raise SchemaError(
