@@ -65,10 +65,8 @@ services:
       SYNC_INTERVAL_S: ${SYNC_INTERVAL_S:-900}
       SYNC_BUDGET_S: ${SYNC_BUDGET_S:-600}
     restart: unless-stopped
-    # one of the two opens (and after an upgrade migrates) the index first
-    depends_on:
-      mcp:
-        condition: service_healthy
+    # no depends_on: `docker compose run sync ...` is how the config is edited, and has to work
+    # while mcp cannot start
 
   cloudflared:
     # started only with `--profile tunnel`, once the Access app exists

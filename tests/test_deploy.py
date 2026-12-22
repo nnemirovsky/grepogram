@@ -1,6 +1,7 @@
 """The one piece of the deploy recipe that has behaviour of its own: the sync loop."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -24,3 +25,11 @@ def test_the_sync_loop_refuses_an_interval_that_would_not_pause(
     assert completed.returncode == 2
     assert "SYNC_INTERVAL_S" in completed.stderr
     assert not ran.exists()
+
+
+def test_the_cli_service_does_not_depend_on_the_server() -> None:
+    """``docker compose run sync ...`` edits the config, so it must work while ``mcp`` cannot
+    start: Compose would start a dependency first and give up when it fails."""
+    compose = (LOOP.parent / "compose.yml").read_text()
+    sync_service = re.search(r"^  sync:\n(.*?)(?=^  \S)", compose, re.M | re.S)
+    assert sync_service is not None and "depends_on" not in sync_service[1]

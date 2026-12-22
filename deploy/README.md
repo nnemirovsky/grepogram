@@ -162,7 +162,7 @@ Over HTTP `research_approve` has no dialog: the agent gets the confirmation toke
 ## Day to day
 
 - **Logs:** `docker compose logs -f mcp sync`.
-- **CLI:** `docker compose run --rm sync grepogram <command>`.
+- **CLI:** `docker compose run --rm sync grepogram <command>`. It works while `mcp` cannot start, so a broken `config.toml` can be fixed the same way (`docker compose run --rm sync nano /data/config.toml`).
 - **One sync at a time.** While the `sync` service is syncing, the `sync` tool and `sources_remove` answer that another sync is running, and `search` answers without refreshing the index. `research_run` is not refused: it still makes the approved joins and admission requests on Telegram, reports `stopped_by: sync_busy`, and fetches on the next run. Try again, or lower `SYNC_BUDGET_S`.
 - **A failing sync** (no session yet, no sources, a lock held) is logged and retried after the interval; the container stays up. A `SYNC_INTERVAL_S` that is not a positive whole number of seconds stops it with a message instead.
 - **Backup:** stop both writers, then archive the volume into a file only you can read. It holds the sessions, so keep it like a password. Copying `index.db` alone from a running system misses what is still in `index.db-wal`.
@@ -173,7 +173,7 @@ Over HTTP `research_approve` has no dialog: the agent gets the confirmation toke
 
 ```bash
 docker compose stop mcp sync
-(umask 077; docker compose run --rm --no-deps -T sync tar -C /data --exclude=./huggingface -cf - . > ~/grepogram-backup.tar)
+(umask 077; docker compose run --rm -T sync tar -C /data --exclude=./huggingface -cf - . > ~/grepogram-backup.tar)
 docker compose start mcp sync
 ```
 
@@ -181,6 +181,6 @@ To restore it (with the old version checked out and built, after an upgrade you 
 
 ```bash
 docker compose stop mcp sync
-docker compose run --rm --no-deps -T sync sh -c 'find /data -mindepth 1 -delete && tar -C /data -xf -' < ~/grepogram-backup.tar
+docker compose run --rm -T sync sh -c 'find /data -mindepth 1 -delete && tar -C /data -xf -' < ~/grepogram-backup.tar
 docker compose up -d
 ```
