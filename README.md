@@ -26,13 +26,14 @@ too short to carry meaning, and the answer usually turns on an exact token anywa
 to through the Telegram user API, groups them into conversation-sized units — time windows, reply
 threads, channel posts — and indexes every unit twice: lexically with FTS5 and Russian/English
 stemming, so exact tokens still win, and densely with `bge-m3` vectors, so a paraphrase lands.
-Both rankings are fused with Reciprocal Rank Fusion, re-scored by a local cross-encoder, and
+Both rankings are fused with Reciprocal Rank Fusion, re-scored by a cross-encoder, and
 returned with dates and deep links. An MCP server hands those tools to your agent along with a
 playbook for using them: run several query variants, read the thread before concluding, cite a
 link per claim.
 
-Your agent supplies the reasoning; grepogram supplies the retrieval. Both models run on your
-machine, and every message, vector and query stays in a SQLite file you own.
+Your agent supplies the reasoning; grepogram supplies the retrieval. By default both models run on
+your machine, and messages and vectors stay in a SQLite file you own. A machine too weak for that
+can use [models running elsewhere](#where-the-models-run), once you confirm what they are sent.
 
 ## How It Works
 
@@ -90,7 +91,8 @@ in a second one beside it.
   they are in the cache they load from it alone: grepogram asks huggingface.co nothing about
   files it already has, and reaches the network only when the cache holds nothing — a first
   download, logged at INFO as one. `HF_HUB_OFFLINE=1` forbids even that, and a model missing
-  from the cache then degrades the search instead of downloading.
+  from the cache then degrades the search instead of downloading. A machine that cannot run them at
+  a useful speed can [use remote ones](#where-the-models-run).
 
 ## Setup in Five Minutes
 
@@ -268,7 +270,10 @@ diagnostics and logs to stderr and the log file.
 | `grepogram prune-deleted [--chat X] [--budget S]` | ask Telegram about every indexed message and drop the ones it no longer has, the discussion group of a channel included; about one request per hundred stored messages, so it is run by hand, resumes where it stopped and is never started by a sync |
 | `grepogram recapture-links [--chat X] [--budget S]` | re-read the indexed messages stored without their links — every message an index built before link capture holds — and store their hidden hyperlinks, URL buttons and forward origins, so research sees them; about one request per hundred such messages, run by hand, resumable, and it changes nothing else of a message and moves no sync cursor |
 | `grepogram import <dir> [--chat-title T] [--account NAME]` | index a Telegram Desktop JSON export — one chat's `messages.json` or a whole account's `result.json`, every chat in it — of history this account can no longer open; offline, idempotent, and the chats it creates are marked unavailable so no sync fetches them and no prune offers them. `--chat-title` names the one chat of a single-chat export and is refused for an export holding several, which carry their own titles; `--account` names the account the export was made from, whose private chats and legacy groups it holds |
-| `grepogram embed [--reembed]` | embed units the dense index does not hold yet; `--reembed` drops every vector and starts over (needed after changing `[models] embed`); refuses while a sync is running |
+| `grepogram embed [--reembed]` | embed units the dense index does not hold yet; `--reembed` drops every vector and starts over (needed after changing `[models] embed`); refuses while a sync is running. When a remote embedder fails it exits 1 with the units embedded and remaining, and the next run carries on |
+| `grepogram models status [--json]` | the provider, endpoint and model of the embedder, the reranker and photo OCR, and whether each remote one is confirmed |
+| `grepogram models remote [--embed] [--rerank] [--ocr] [--json]` | confirm that data may be sent to the remote models the config names; with no kind it covers every one still unconfirmed. It shows what is sent where and asks first (a typed-back code on a terminal, or the summary and a `--confirm` token for an agent). See [Where the Models Run](#where-the-models-run) |
+| `grepogram models local [--embed] [--rerank] [--ocr]` | withdraw that confirmation, every one with no kind; the model stays off until it is confirmed again |
 | `grepogram search <query> …` | search the index, see below |
 | `grepogram thread <chat> <msg_id> [--json]` | print the whole reply thread a message belongs to, root first; for a channel post, the post followed by its comments from the linked discussion group |
 | `grepogram context <chat> <msg_id> [--before N] [--after N] [--json]` | print the messages around one in its chat, bounded to the message's own thread or forum topic where Telegram gave it one, the message included (15 each way by default) |
@@ -413,14 +418,8 @@ than failing the whole request over a language the system does not know. Where a
 missing nothing breaks — the media is parked as "no extractor here" and `--retry-failed` picks it
 up once the extra is installed.
 
-**Remote OCR.** With `[media] ocr_provider = "azure"`, an `ocr_endpoint`, the key's variable and a
-confirmation (`grepogram models remote --ocr`), photos are read by Azure AI Document Intelligence
-(`prebuilt-read`) instead, on any platform; the service detects the language itself. While it is
-not confirmed or its key is not set, macOS Vision reads the photos where it can, and elsewhere
-they stay pending, with a warning, until it is usable. A photo the service cannot read is "could
-not be read". A failure of the endpoint itself (the key, the quota, no connection) stops the whole
-`extract` run before anything more is downloaded, and leaves what is left pending. Photos already
-parked as "no extractor here" need `--retry-failed`.
+**OCR without a Mac.** Azure AI Document Intelligence can read the photos instead, on any platform
+and without the `media` extra, once you configure and confirm it; see [Photo OCR](#photo-ocr).
 
 Every message with media carries a state, and `grepogram extract` reports them:
 
@@ -428,7 +427,7 @@ Every message with media carries a state, and `grepogram extract` reports them:
 |---|---|---|
 | pending | not looked at yet | `grepogram extract` — except in an imported or unavailable chat, where nothing can be fetched and the media stays pending for good; those rows are counted apart, as `in chats nothing can re-fetch`, so `media pending` only ever names work another run could do |
 | read | the file was read; the text may still be empty, which is what a photo holding no text looks like | nothing |
-| no extractor here | this build cannot read that kind: a video, sticker or poll (which nothing reads), an attachment that is neither PDF nor DOCX (a `.xlsx`, a `.zip`, an `.apk` — decided from the file name, never downloaded), a document without the `media` extra, a photo off macOS or without the extra, or a voice message or video note — those are not transcribed yet; whisper.cpp is on the roadmap | install the `media` extra if it applies, then `grepogram extract --retry-failed` |
+| no extractor here | this build cannot read that kind: a video, sticker or poll (which nothing reads), an attachment that is neither PDF nor DOCX (a `.xlsx`, a `.zip`, an `.apk` — decided from the file name, never downloaded), a document without the `media` extra, a photo with neither macOS Vision (the extra, on a Mac) nor remote OCR, or a voice message or video note — those are not transcribed yet; whisper.cpp is on the roadmap | install the `media` extra or set up remote OCR if it applies, then `grepogram extract --retry-failed` |
 | could not be read | a corrupt file, a mislabelled one (a `.docx` holding a PDF), a download that failed | `grepogram extract --retry-failed` |
 | too large to download | Telegram reported it larger than `media.max_download_mb`, so it was never fetched | raising the cap does not queue it again; nothing re-reads a skipped file |
 | switched off in `[media]` | `enabled`, `ocr` or `documents` is `false` for that kind | switch it back on — the next `extract` queues it again by itself |
@@ -436,6 +435,304 @@ Every message with media carries a state, and `grepogram extract` reports them:
 `[media]` is documented key by key under [Configuration](#configuration). Turning a kind off is
 not destructive: text already extracted stays extracted and stays searchable, and only new work
 stops.
+
+## Where the Models Run
+
+grepogram uses three models: an embedder, a reranker and photo OCR. By default all three run on your
+machine, and most people should leave it that way. A remote model is worth setting up when:
+
+- this machine is too slow to embed a long history, or has no GPU;
+- you have a stronger machine of your own on the same network;
+- you want photo OCR somewhere other than a Mac.
+
+Each model is switched separately, and a config edit alone sends nothing: a remote model stays off
+until you [confirm it](#confirming-a-remote-model). `grepogram config init` has already written
+every key below into `config.toml`, so change the values there instead of pasting a key a second
+time.
+
+### Everything on this machine
+
+This is the default and needs no configuration. It suits a Mac with Apple Silicon:
+
+```ini
+[models]
+embed_provider = "local"
+rerank_provider = "local"
+```
+
+```sh
+uv tool install --managed-python --python 3.12 'grepogram[dense]'
+grepogram sync
+grepogram search "открыть счёт без DNI"
+```
+
+### The history embedded in the cloud, queries here
+
+This is for a machine that can embed one query quickly but not a whole history. A hosted copy of
+`bge-m3` embeds what is already stored. Queries, and the messages later syncs bring in, are embedded
+by the same model on this machine:
+
+```ini
+[models]
+embed = "BAAI/bge-m3"
+embed_provider = "openai"
+embed_endpoint = "https://api.deepinfra.com/v1/openai"
+embed_api_key_env = "DEEPINFRA_API_KEY"
+embed_dim = 1024
+query_provider = "local"
+sync_embedder = "query"
+```
+
+```sh
+uv tool install --managed-python --python 3.12 'grepogram[dense]'
+read -rs DEEPINFRA_API_KEY && export DEEPINFRA_API_KEY   # paste the key, then Enter
+grepogram models remote --embed    # shows what will be sent, and asks
+grepogram sync --budget 600        # the first one warns that its units wait for `grepogram embed`
+grepogram embed                    # sends the stored text
+grepogram search "открыть счёт без DNI"
+```
+
+After that only `grepogram embed` sends anything, and only the units no sync has embedded, unless
+you ask for `--reembed`. Without the `sync_embedder` line every sync sends its new messages to the
+cloud as well. The reranker here is still the local one; a remote reranker would be sent every
+query.
+
+An index already embedded locally with `BAAI/bge-m3` keeps its vectors. Any OpenAI-compatible host
+of the same model will do, but `embed` has to be the host's name for it, and the local copy is
+loaded from Hugging Face under that name. For a host with a name of its own, such as Cloudflare
+Workers AI (`@cf/baai/bge-m3`), point `onnx_file` at
+[an ONNX copy](#a-faster-local-copy-for-queries) instead.
+
+### Your own server on another machine
+
+This is for a machine with no room for the models and another one with a GPU. Run
+[text-embeddings-inference](https://github.com/huggingface/text-embeddings-inference) (TEI) there,
+one container per model:
+
+```sh
+docker run -d --gpus all -p 8080:80 -v tei:/data \
+    ghcr.io/huggingface/text-embeddings-inference:cuda-1.10 --model-id BAAI/bge-m3
+docker run -d --gpus all -p 8081:80 -v tei:/data \
+    ghcr.io/huggingface/text-embeddings-inference:cuda-1.10 --model-id BAAI/bge-reranker-v2-m3
+```
+
+Then point grepogram at it, `gpu-box` being that machine's name:
+
+```ini
+[models]
+embed_provider = "openai"
+embed_endpoint = "http://gpu-box:8080/v1"
+embed_dim = 1024
+rerank_provider = "tei"
+rerank_endpoint = "http://gpu-box:8081"
+```
+
+```sh
+uv tool install --managed-python --python 3.12 grepogram   # no `dense` extra
+grepogram models remote            # covers both models
+grepogram sync
+grepogram search "открыть счёт без DNI"
+```
+
+Plain `http://` and a missing key are accepted only for a private host: loopback, a name without
+dots, `*.ts.net`, a Tailscale address (`100.64.0.0/10`) or an RFC 1918 one. Over `http://` the text
+crosses that network unencrypted unless the network encrypts it, as Tailscale does. The commands
+above open both ports to everyone who can reach the machine. TEI takes an `--api-key`; put the same
+key in an environment variable here and name it in `embed_api_key_env` and `rerank_api_key_env`.
+
+A reranker has about five seconds to score `search.rerank_top` units (40), which a server without a GPU
+may not manage. Lower `rerank_top`, or leave the reranker local.
+
+### Confirming a remote model
+
+```sh
+grepogram models status            # provider, endpoint, model, confirmed or not
+grepogram models remote            # confirm every remote model still waiting
+grepogram models local --embed     # withdraw one confirmation; with no kind, all of them
+```
+
+`models remote` shows the provider, the endpoint, the model and what will be sent, then asks:
+
+| model | what a confirmed endpoint is sent |
+|---|---|
+| embedder | the text of every indexed message, private chats and other people's messages included, and every search query. With `query_provider = "local"` it gets no queries; with `sync_embedder = "query"` it gets messages only from `grepogram embed` |
+| reranker | every search query, and the text of the units that search ranks, which can come from any indexed chat, private ones included |
+| OCR | the photos in every indexed chat, private ones included, as `grepogram extract` reads them |
+
+Chats a [research](#research-finding-chats-you-do-not-index-yet) run adds are indexed like any
+other, so theirs are sent too. [PRIVACY.md](PRIVACY.md#remote-models) lists what each request holds.
+
+The confirmation is bound to the provider, the endpoint URL and the model. Change one of them, or a
+setting that makes the embedder receive more, and the model stops until you confirm again. The key,
+`embed_batch` and a setting that makes it receive less need no new confirmation.
+
+`models local`, or a change to the provider, endpoint or model, also stops a `sync`, `embed` or
+`extract` that is already running, before its next request. It does not delete what was already
+sent. The provider setting stays, so the model is off rather than local; set the provider to
+`"local"` to run it here again.
+
+The key is read from the environment variable you name and never belongs in `config.toml`. Every
+process that uses the model needs that variable: your shell, a cron job, the MCP client that starts
+`grepogram-mcp`.
+
+### Other embedding endpoints
+
+Any OpenAI-compatible `/embeddings` works; grepogram appends that path to `embed_endpoint`. For
+Azure OpenAI, `embed` is the name of your deployment:
+
+```ini
+[models]
+embed = "text-embedding-3-large"
+embed_provider = "openai"
+embed_endpoint = "https://my-resource.openai.azure.com/openai/v1"
+embed_api_key_env = "AZURE_OPENAI_API_KEY"
+embed_auth = "api-key"
+embed_dim = 3072
+embed_send_dimensions = true
+```
+
+Vectors of two models cannot be compared, so an index embedded with another model needs
+`grepogram embed --reembed`. It sends the endpoint a test request first and drops the old vectors
+only if that is answered. A model you cannot run here has to be sent your queries as well.
+
+When the bulk embedder moves to another host under the same model id, grepogram compares the id and
+the vector width, not the vectors. If search gets worse after such a move, run
+`grepogram embed --reembed`.
+
+### Rerankers
+
+| `rerank_provider` | for | `rerank_endpoint` | `rerank` |
+|---|---|---|---|
+| `local` | the default, on this machine | | `BAAI/bge-reranker-v2-m3` |
+| `tei` | text-embeddings-inference | its base URL | not sent, since a TEI server holds one model, but still part of the confirmation |
+| `cohere` | Cohere, Jina, Infinity and others with the same `/rerank` | the base URL, such as `https://api.jina.ai/v1` or `https://api.cohere.com/v2` | the provider's model name, such as `jina-reranker-v3.5` |
+| `jev` | TypeSafe's Jev decision model | the full URL, on one of three hosts: `https://api.typesafe.ai/v1/systemone` (or `api.us.typesafe.ai`), or `https://api.cloudflare.com/client/v4/accounts/<account id>/ai/run` | `jev-latest` for TypeSafe, `typesafe/jev` for Cloudflare |
+
+```ini
+[models]
+rerank = "jina-reranker-v3.5"
+rerank_provider = "cohere"
+rerank_endpoint = "https://api.jina.ai/v1"
+rerank_api_key_env = "JINA_API_KEY"
+```
+
+Jev is asked one yes/no question per candidate, all in one call, and the longest candidates are cut
+to fit its context window. On any other host the `jev` reranker is skipped with a warning.
+
+**Choosing one.** Measure it on your own chats. Write down some questions with links to the messages
+that answer them, one JSON object per line, in a file outside any repository:
+
+```json
+{"query": "открыть счёт без DNI", "lang": "ru", "relevant": ["https://t.me/arg_chat/1284"]}
+{"query": "visa run after June", "lang": "en", "relevant": ["https://t.me/c/1234567890/77"]}
+```
+
+The links are the ones `grepogram search` prints. Configure and confirm a reranker, run the eval,
+and do the same for the next one:
+
+```sh
+uv run python -m grepogram.search_eval run --queries ~/queries.jsonl --out ~/jina.json
+uv run python -m grepogram.search_eval compare ~/jina.json ~/cohere.json
+```
+
+That is from a checkout; with an installed tool, replace `uv run python` with
+`"$(uv tool dir)/grepogram/bin/python"`. Each report compares the configured reranker with the local
+one, and a local query embedder with the bulk one, by nDCG@10, MRR@10 and latency per language. The
+eval runs real searches, so a confirmed remote model it measures is sent your queries (a reranker
+also the units they rank). The report holds no query, link or message text.
+
+### Photo OCR
+
+Azure AI Document Intelligence (`prebuilt-read`) reads photos on any platform and detects the
+language itself:
+
+```ini
+[media]
+ocr_provider = "azure"
+ocr_endpoint = "https://my-resource.cognitiveservices.azure.com"
+ocr_api_key_env = "AZURE_DI_KEY"
+```
+
+```sh
+grepogram models remote --ocr
+grepogram extract --retry-failed   # once, to take in the photos already parked
+grepogram sync                     # embeds what was read
+```
+
+`--retry-failed` matters if `extract` ran before: photos parked as "no extractor here" are skipped
+without it. Photos macOS Vision has already read are not read again.
+
+While the endpoint is not confirmed or its key is not set, macOS Vision reads the photos where it
+can. Elsewhere they stay pending, with a warning, and a plain `grepogram extract` picks them up
+later.
+
+### A faster local copy for queries
+
+`query_provider = "local"` runs the `embed` model through torch. With `local_backend = "onnx"` it
+runs through ONNX Runtime on the CPU, which needs the `onnx` extra and no torch. The local reranker
+still needs `dense`; without that extra or a remote reranker, searches skip reranking with a
+warning.
+
+`BAAI/bge-m3` ships only a full-precision ONNX file, and an int8 copy of it is faster. On an Apple
+M1 Pro the int8 copy embedded a query in about 9 ms, the full-precision file in 22 ms and torch on
+the same CPU in 96 ms. No x86 CPU has been measured. Make the copy once. This downloads 2.3 GB into
+a directory of your own, and `original/` can be deleted afterwards:
+
+```bash
+uv run --no-project --python 3.12 \
+    --with onnxruntime --with onnx --with transformers python - <<'PY'
+from pathlib import Path
+
+from huggingface_hub import snapshot_download
+from onnxruntime.quantization import QuantType, quantize_dynamic
+from transformers import AutoTokenizer
+
+out = Path("~/.cache/grepogram/bge-m3-onnx").expanduser()
+snapshot_download("BAAI/bge-m3", allow_patterns=["onnx/*"], local_dir=out / "original")
+source = out / "original" / "onnx"
+quantize_dynamic(
+    source / "model.onnx", out / "model_qint8.onnx", weight_type=QuantType.QInt8, per_channel=True
+)
+AutoTokenizer.from_pretrained(source).save_pretrained(out)
+PY
+```
+
+Then install `'grepogram[dense,onnx]'` and set, next to the cloud embedder above:
+
+```ini
+[models]
+query_provider = "local"
+local_backend = "onnx"
+onnx_file = "~/.cache/grepogram/bge-m3-onnx/model_qint8.onnx"
+```
+
+**The parity check.** The local copy and the bulk embedder have to produce the same vectors. Before
+trusting the local copy, grepogram embeds about eight stored units with it and compares the result
+with their stored vectors. Below a mean cosine of 0.95 dense search turns off, and the warning gives
+the measured value; with `sync_embedder = "query"` a sync then leaves its units for
+`grepogram embed`. The result is kept until the model settings or the ONNX file change, or until
+`--reembed`. The int8 copy above measured 0.986 on synthetic texts. The check uses short units, so
+it does not notice a host that cuts long texts short.
+
+### When a remote model fails
+
+| what fails | what happens |
+|---|---|
+| the embedder, during a search | one retry, about five seconds in all, then a lexical search with a warning |
+| the reranker, during a search | the same limits, then the fused order with a warning |
+| the embedder, during `sync` or `embed` | up to three tries and 30 seconds per request, then the pass stops. Finished batches stay and the next run embeds the rest. `sync` warns; `embed` exits 1 with the counts |
+| OCR, one photo | that photo becomes "could not be read" |
+| OCR, the endpoint itself (key, quota, no connection) | `extract` stops before it downloads anything more, and the rest stays pending |
+| no confirmation, or the key variable is not set | the model is off, with a warning that says why |
+
+A remote embedder or reranker is never replaced by the local model on its own. Errors and the log
+name the endpoint's host and the HTTP status, never the text that was sent or the answer.
+
+**What has not been tried live.** The remote models have been tested against stub servers only, with
+requests and answers shaped after each API's public documentation. In particular the Jev API
+(through TypeSafe and through Cloudflare), Azure Document Intelligence and Cloudflare Workers AI
+embeddings have not been checked against the live service, and Jev's quality on Russian text is
+unknown. If one of them does not work for you, please open an issue.
 
 ## Several Accounts
 
@@ -651,7 +948,7 @@ grepogram research stop 1            # explores no further; the sources it added
   with code 3. The agent shows you the summary; running the same command with
   `--confirm <token>` then grants it. The token is bound to that summary: if anything changed in
   between — another candidate state, other items — it is refused and a fresh summary and token
-  are printed. `accounts rm` and `leave` work the same way.
+  are printed. `accounts rm`, `leave` and `models remote` work the same way.
 - **Through MCP**, `research_approve` shows the summary in the client's dialog where it has one.
   A client without a dialog gets the summary and a `confirm` token, and calls again with it.
 
@@ -670,7 +967,8 @@ second layer beside it, add the "ask" rules yourself to `~/.claude/settings.json
     "ask": [
       "Bash(grepogram research approve:*)",
       "Bash(grepogram accounts rm:*)",
-      "Bash(grepogram leave:*)"
+      "Bash(grepogram leave:*)",
+      "Bash(grepogram models remote:*)"
     ]
   }
 }
@@ -754,7 +1052,8 @@ delete indexed history, `extract` and `recapture-links` are long flood-exposed n
 `import` reads a
 directory the server has no reason to be looking at, `auth` and `accounts rm` sign accounts in
 and out (the `accounts` tool only lists them), `leave` is the one command that changes an account
-on Telegram, and `research unexclude` lifts a decision the user made. They stay in the terminal,
+on Telegram, `models` decides what may be sent to a remote model, and `research unexclude` lifts
+a decision the user made. They stay in the terminal,
 and an agent that needs one should say so rather than find it. The `sync` tool is also the door to a pending unit re-cut: an
 explicit `sync()` moves one along, four chats a run, while the automatic refresh inside `search`
 never starts one however long its budget.
@@ -772,18 +1071,19 @@ accounts differ.
 
 The server re-reads `config.toml` when the file changes, so a source added with the CLI while
 an agent session runs is picked up by the next tool call. Every change to the file — by the server or
-by `grepogram sources add` / `rm`, `auth --account`, `accounts rm` or `research run` in a
-terminal — is a read-modify-write under `config.lock`, so one side's save never undoes the
-other's. Models are loaded once per server process; a model that
-fails to load is not retried until the server restarts.
+by `grepogram sources add` / `rm`, `auth --account`, `accounts rm`, `models remote` / `local` or
+`research run` in a terminal — is a read-modify-write under `config.lock`, so one side's save never
+undoes the other's. A model is loaded once and kept until its settings change, so confirming or
+withdrawing a remote one takes effect at the next tool call. A model that fails to load is not
+retried until its settings change or the server restarts.
 
 ## Configuration
 
 `grepogram config init` writes this file to `~/.config/grepogram/config.toml` (mode 0600). Every
 key is optional; the values shown are the defaults. Every command that edits the file rewrites
 it without comments: `sources add` / `rm`, `auth --account` (which lists the new account),
-`accounts rm`, a `research run` that adds sources, and the MCP `sources_add`, `sources_remove`
-and `research_run`.
+`accounts rm`, `models remote` / `local`, a `research run` that adds sources, and the MCP
+`sources_add`, `sources_remove` and `research_run`.
 
 ```toml
 [telegram]
@@ -886,8 +1186,8 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.rerank` | sentence-transformers cross-encoder used when `rerank` is on |
 | `models.device` | `auto`, `mps` or `cpu`; on `mps` the weights run in fp16 |
 | `models.max_seq_length` | how many tokens of a unit either model reads; the rest is truncated. Raising it embeds more of a long unit and costs encode time — see [Unit length and the token cap](#how-search-works). Nothing detects a change, so it takes effect on an existing index only after `grepogram embed --reembed` |
-| `models.embed_provider`, `models.rerank_provider` | where each model runs: `local`, or a remote API: `openai` (any OpenAI-compatible `/embeddings`) for the embedder, `cohere`, `tei` or `jev` for the reranker |
-| `models.embed_endpoint`, `models.rerank_endpoint` | base URL of the remote API, required when the provider is not `local`; for the `jev` reranker the full URL the call is posted to, `https://api.typesafe.ai/v1/systemone` (with `rerank = "jev-latest"`) or `https://api.cloudflare.com/client/v4/accounts/<account id>/ai/run` (with `rerank = "typesafe/jev"`), and the reranker is skipped for any other host. It must be `https://` unless the host is private: loopback, a single-label name such as a compose service, `*.ts.net`, a Tailscale address (`100.64.0.0/10`) or an RFC 1918 one |
+| `models.embed_provider`, `models.rerank_provider` | [where each model runs](#where-the-models-run): `local`, or a remote API: `openai` (any OpenAI-compatible `/embeddings`) for the embedder, `cohere`, `tei` or `jev` for the reranker |
+| `models.embed_endpoint`, `models.rerank_endpoint` | base URL of the remote API, required when the provider is not `local`; for the `jev` reranker the full URL (see [Rerankers](#rerankers)). It must be `https://` unless the host is [private](#your-own-server-on-another-machine), and hold no credentials, query string or fragment |
 | `models.embed_api_key_env`, `models.rerank_api_key_env` | the name of the environment variable that holds the key, never the key itself; may be empty only for a private host |
 | `models.embed_auth`, `models.rerank_auth` | how the key is sent: `bearer` (`Authorization: Bearer`) or `api-key` (an `api-key` header) |
 | `models.embed_dim` | vector width of a remote embedder, required for one; the local model knows its own |
@@ -895,8 +1195,8 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `models.embed_batch` | the most texts sent to a remote embedder in one request. The default, 32, is what a default text-embeddings-inference server accepts (`--max-client-batch-size`); raise it for an endpoint that takes more |
 | `models.embed_consent`, `models.rerank_consent` | the record of your confirmation to use that remote model, written by `grepogram models remote`; do not edit it by hand |
 | `models.query_provider` | what embeds a search query: `same` (the bulk embedder, `embed_provider`) or `local`, a copy of the `embed` model on this machine, so queries never leave it |
-| `models.local_backend` | how that local copy runs: `torch`, or `onnx` (ONNX Runtime on the CPU; `uv sync --extra onnx`) |
-| `models.onnx_file` | the ONNX file of the `onnx` backend, with its tokenizer beside it: a file in the `embed` repository (`onnx/model.onnx` when empty), or an absolute path to a copy of your own, such as an int8 one (see below) |
+| `models.local_backend` | how that local copy runs: `torch`, or `onnx` (ONNX Runtime on the CPU; needs the `onnx` extra) |
+| `models.onnx_file` | the ONNX file of the `onnx` backend, with its tokenizer beside it: a file in the `embed` repository (`onnx/model.onnx` when empty), or an absolute path to a copy of your own, such as [an int8 one](#a-faster-local-copy-for-queries) |
 | `models.sync_embedder` | who embeds what a sync or an import adds: `bulk` or `query` (the latter needs `query_provider = "local"`) |
 | `search.k` | default number of hits for the CLI |
 | `search.rrf_k` | the constant in `1 / (rrf_k + rank)` |
@@ -912,10 +1212,10 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `sync.edit_refetch` | how many of the newest messages of each chat are re-read to pick up edits and reaction counts — after every sync that finishes the chat's incremental pass (skipped on the chat's first sync and when the budget stops the chat); for a channel with `comments` the re-read posts whose reply count grew get their threads fetched again |
 | `sync.flood_sleep_threshold` | Telethon sleeps through a `FloodWait` up to this many seconds; a longer one stops the run with a warning and the chats resume next time |
 | `media.enabled` | master switch for the extraction pass: with it off, no media is downloaded and no text is read out of one |
-| `media.ocr` | read text off photos with macOS Vision; needs the `media` extra and a Mac, and is simply unavailable elsewhere |
+| `media.ocr` | read text off photos. macOS Vision needs the `media` extra and a Mac; `ocr_provider = "azure"` needs neither |
 | `media.documents` | read text out of PDF and DOCX attachments; needs the `media` extra |
 | `media.max_download_mb` | a file Telegram reports as larger than this is skipped without being downloaded |
-| `media.ocr_provider` | who reads photos: `local` (macOS Vision) or `azure` (Azure AI Document Intelligence) |
+| `media.ocr_provider` | who reads photos: `local` (macOS Vision) or `azure` ([Azure AI Document Intelligence](#photo-ocr)) |
 | `media.ocr_endpoint`, `media.ocr_api_key_env`, `media.ocr_consent` | the endpoint, the key's environment variable and the recorded confirmation of remote OCR, on the same terms as the `models.*` ones |
 | `research.enabled` | research (discovering chats you do not index yet, from a question and seed chats) is off until this is `true`; every research command and tool refuses while it is off, and ordinary search never widens what it reads |
 | `research.chat_search` | let discovery ask Telegram's own chat search (`contacts.search`) for public chats by name; still needs a `global_search` approval in the session, whose text says the query leaves this machine |
@@ -936,37 +1236,6 @@ admission_timeout_days = 30            # an unanswered admission request is give
 | `sources[].account` | the account that fetches the source: `default` when omitted, otherwise a name listed under `[[accounts]]`. A source of another account has the id `<account>/chat:…` or `<account>/folder:…`, so two accounts can each list the same `chat` value |
 | `sources[].since` | `YYYY-MM-DD`; history before this date is skipped on the first sync of the chat |
 | `sources[].comments` | channels only: index the comment threads of the linked discussion group as well; on a folder source it applies to every channel in the folder. The comments are stored under the group, each naming the channel and the post it hangs under; a source that lists the group itself (the folder holding both, or a `chat` entry) indexes its whole history on top, and the two share one set of rows |
-
-#### A local query embedder
-
-With `query_provider = "local"` queries are embedded on this machine while `grepogram embed` uses the bulk embedder. Both use the one model id in `models.embed`. Before trusting the local copy grepogram embeds about eight stored units with it and compares them with their stored vectors; below a mean cosine of 0.95 dense search turns off with the measured value in the warning, and with `sync_embedder = "query"` a sync leaves its units for `grepogram embed`.
-
-`BAAI/bge-m3` ships no int8 ONNX file (only the full-precision `onnx/model.onnx`), so make one once. This downloads the ONNX files (2.3 GB) into a directory of your own, not the Hugging Face cache, and quantizes them with ONNX Runtime's dynamic quantization, one scale per channel (on synthetic texts it stayed closer to the full model than one scale per tensor, mean cosine 0.986 against 0.980); `original/` can be deleted afterwards:
-
-```bash
-uv run --extra onnx python - <<'PY'
-from pathlib import Path
-
-from huggingface_hub import snapshot_download
-from onnxruntime.quantization import QuantType, quantize_dynamic
-from transformers import AutoTokenizer
-
-out = Path("~/.cache/grepogram/bge-m3-onnx").expanduser()
-snapshot_download("BAAI/bge-m3", allow_patterns=["onnx/*"], local_dir=out / "original")
-source = out / "original" / "onnx"
-quantize_dynamic(
-    source / "model.onnx", out / "model_qint8.onnx", weight_type=QuantType.QInt8, per_channel=True
-)
-AutoTokenizer.from_pretrained(source).save_pretrained(out)
-PY
-```
-
-```ini
-[models]
-query_provider = "local"
-local_backend = "onnx"
-onnx_file = "~/.cache/grepogram/bge-m3-onnx/model_qint8.onnx"
-```
 
 `GREPOGRAM_HOME=<dir>` puts every file (`config.toml`, `config.lock`, `session.session`,
 `sessions/`, `index.db`, `research.db`, `sync.lock`, `logs/`) under one directory; the tests use it. `GREPOGRAM_FAKE_MODELS=1`
@@ -1091,9 +1360,10 @@ result set of one, or one whose scores are all but identical, is left alone for 
 
 **Degradation.** The dense side is used only when vectors exist and come from the configured
 model. No vectors yet, the `dense` extra missing, a model that cannot load, a model change without
-`--reembed` — each turns into a `dense search unavailable: …` warning and a lexical search. A
-reranker that cannot load adds `reranking unavailable: …` and the fused order stands. No Metal
-means CPU with a one-time warning in the log.
+`--reembed`, a remote embedder that is unconfirmed or fails, a local query copy that fails the
+parity check — each turns into a `dense search unavailable: …` warning and a lexical search. A
+reranker that cannot load or answer adds `reranking unavailable: …` and the fused order stands. No
+Metal means CPU with a one-time warning in the log.
 
 **Filters.** Chat specs are resolved against the indexed chats — an id, `@username`, a `t.me`
 link, `folder:<name>` or `import:<slug>` (through the source that pulled the chats in, matched
@@ -1167,7 +1437,7 @@ a session created with `grepogram auth` while the server runs is picked up by it
 
 | file | purpose | mode |
 |---|---|---|
-| `~/.config/grepogram/config.toml` | settings, API keys, sources | 0600 |
+| `~/.config/grepogram/config.toml` | settings, the Telegram API credentials, sources, and which remote models you confirmed (not their keys) | 0600 |
 | `~/.config/grepogram/session.session` | Telethon session with the default account's auth key | 0600 |
 | `~/.config/grepogram/sessions/<name>.session` | the session of every other account `grepogram auth --account` signed in (the directory is 0700) | 0600 |
 | `~/Library/Application Support/grepogram/index.db` | messages with their links and forward origins, units, FTS and vector tables, and which accounts reach which chat (WAL) | — |
@@ -1188,18 +1458,20 @@ interrupted. Nothing downloaded is kept; what survives the pass is the recognise
 same `index.db` as everything else. A file Telegram reports as larger than `media.max_download_mb`
 is never downloaded in the first place.
 
-Two kinds of traffic leave the machine: MTProto requests to Telegram from your own accounts — the
-same ones a client makes when you scroll a chat, plus one download per media file while `extract`
-runs and, once research is enabled, its metadata probes and the joins and admission requests you
-approved — and a single download per model from `huggingface.co` the first time the `dense` extra
-needs one. A research question reaches Telegram only as a global search a session was approved
-for, and the approval says so before it does. OCR is no exception to any of this: macOS Vision reads the image on the machine,
-through a framework already installed on it, and sends nothing anywhere. Message text, extracted
-text, embeddings, queries and results stay in the SQLite file and in your agent's conversation,
-which for a hosted model such as Claude leaves the machine with each request; see
-[PRIVACY.md](PRIVACY.md).
-Embedding and reranking run locally, so a search costs a Telegram round trip at most; the language
-model is whichever agent you connect, and grepogram itself needs only your Telegram credentials.
+By default two kinds of traffic leave the machine: MTProto requests to Telegram from your own
+accounts — the same ones a client makes when you scroll a chat, plus one download per media file
+while `extract` runs and, once research is enabled, its metadata probes and the joins and admission
+requests you approved — and a single download per model from `huggingface.co` the first time the
+`dense` extra needs one. A research question reaches Telegram only as a global search a session was
+approved for, and the approval says so before it does. macOS Vision reads images on the machine and
+sends nothing anywhere. Message text, extracted text, embeddings, queries and results stay in the
+SQLite file and in your agent's conversation, which for a hosted model such as Claude leaves the
+machine with each request. grepogram itself needs only your Telegram credentials.
+
+A third kind of traffic exists only once you confirm a remote model with `grepogram models remote`:
+message text, search queries or photos go to the endpoint you configured. [PRIVACY.md](PRIVACY.md)
+lists what each model receives.
+
 Logs keep message text below DEBUG level, where it is replaced by its length and a short digest.
 grepogram starts no other process and launches no application: results carry links, and opening
 one is the reader's own click.
@@ -1268,7 +1540,7 @@ connections are held open rather than refused — a firewall prompt nobody answe
   reports more replies than are stored; edited comments are not.
 - Text is read out of media only when you run `grepogram extract`, never by a sync, and only for
   photos, PDFs and DOCX files. Voice messages and video notes are not transcribed yet —
-  whisper.cpp is on the roadmap — and OCR needs macOS with the `media` extra, with Russian
+  whisper.cpp is on the roadmap — and local OCR needs macOS with the `media` extra, with Russian
   recognition needing macOS 15. Everything a build cannot read is parked rather than retried,
   and `--retry-failed` queues it again once that changes. A file over `media.max_download_mb` is
   skipped for good: raising the cap later does not queue it again.
@@ -1334,8 +1606,8 @@ connections are held open rather than refused — a firewall prompt nobody answe
   uncommitted write open on the session file (a sync in another Telethon-based tool, say) can
   fail with `database is locked`; grepogram's own clients only read it.
 - Every command and tool that edits `config.toml` — `sources add` / `rm`, `auth --account`,
-  `accounts rm`, `research run`, and the MCP `sources_add`, `sources_remove` and
-  `research_run` — rewrites it without its comments,
+  `accounts rm`, `models remote` / `local`, `research run`, and the MCP `sources_add`,
+  `sources_remove` and `research_run` — rewrites it without its comments,
   so signing in a second account drops the annotated template; the template is the block in
   [Configuration](#configuration).
 - The MCP contract targets the `mcp` 1.x SDK (`FastMCP`); 2.x renamed the API and is excluded by

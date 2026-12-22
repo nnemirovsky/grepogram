@@ -20,8 +20,10 @@ assignees: ''
 - **macOS version**: <!-- Apple menu → About This Mac, or `sw_vers -productVersion` — and say
       whether it is Apple Silicon or Intel -->
 - **Optional extras installed**: <!-- `dense` (torch, sentence-transformers), `media` (pypdf,
-      python-docx, Vision OCR), both, or neither. `uv tool install` / `uv sync` shows which you
+      python-docx, Vision OCR), `onnx`, or none. `uv tool install` / `uv sync` shows which you
       asked for; `grepogram search` warns when the dense side is unavailable. -->
+- **Remote models**: <!-- the output of `grepogram models status`, if any of them is remote; take
+      out a host name you do not want public -->
 - **Installed how**: <!-- `uv tool install`, `uv run` from a checkout, or something else -->
 - **Python**: <!-- any command that opens the index fails with `ExtensionsUnsupported` when
       the interpreter cannot load SQLite extensions; if you hit that, say which python3.12 uv

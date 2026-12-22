@@ -9,7 +9,9 @@ Python 3.12 pinned, `uv` only (no pip, no global installs), developed on macOS.
 
 - `uv sync --managed-python --all-extras --all-groups` — full environment. The `dense` extra
   brings torch and sentence-transformers; the `media` extra brings pypdf, python-docx and
-  pyobjc-framework-Vision. `--managed-python` is not decoration: sqlite-vec is a
+  pyobjc-framework-Vision; the `onnx` extra brings onnxruntime, onnx and transformers, and must
+  not bring optimum (it holds transformers below 5). `--managed-python` is not decoration:
+  sqlite-vec is a
   loadable extension, and uv would otherwise build the venv on whichever `python3.12` it finds
   first — python.org's macOS build and Apple's system Python are compiled without
   `--enable-loadable-sqlite-extensions`, so `db.connect` refuses them (`ExtensionsUnsupported`).
@@ -90,7 +92,9 @@ never change the git identity.
 - Message text never reaches the log above DEBUG; pass it through `log.redact()`. Neither does
   an invite or shared-folder link read out of someone's message (a private way in): a research
   refusal note is logged at DEBUG (`research.joining._refuse_candidate`), and `mcp.tool_failure` logs a
-  `ResearchError` or `SourceError` by its type above DEBUG, its text at DEBUG.
+  `ResearchError` or `SourceError` by its type above DEBUG, its text at DEBUG. What goes to or
+  comes from a remote model reaches no log line and no exception at any level: a `RemoteError` holds
+  the host, the status and a reason written in this repository.
 - **A chat's Telegram identity is `(scope, peer_id)`, and `chats.id` is only its row.**
   `peer_id` is Telethon's marked id. `scope` is `''` for a channel or supergroup — global ids and
   global message ids, so one row whichever account reaches it, fetched once — and the account
@@ -108,7 +112,8 @@ never change the git identity.
   candidates, and `<account>/<peer>` names one (`filters.resolve_chat`). `ChatRow.peer_id = 0` /
   `scope = ""` resolve on construction to `id` and the default account's scope.
 - Every confirmation of consent or of a change a config edit cannot undo — `accounts rm`,
-  `leave`, `research approve` — happens in one of two ways, and never through stdin or a bare
+  `leave`, `research approve`, `models remote` — happens in one of two ways, and never through stdin
+  or a bare
   `--yes`. At a controlling terminal (`cli._terminal` over `/dev/tty`) the yes is a random code
   the question shows, typed back (`cli._ask`), never `y`. Without one — an agent running the
   command — the command prints the exact summary, a token bound to it (`grepogram.consent`) and
@@ -127,6 +132,15 @@ never change the git identity.
   real terminal. The autouse `no_terminal` fixture points `cli.TERMINAL` at a path nothing opens,
   so the real opener runs and the token path is taken; a test that answers installs its own
   terminal, and `tests/test_cli.py` drives the real opener on an `os.openpty()` pair.
+- **Nothing is sent to a remote model that `remote.confirmed(cfg, kind)` does not cover.** The
+  confirmation is a fingerprint of the provider, the endpoint URL, the model and, for the embedder,
+  what the config keeps from it (`remote.withheld_from`); only `models remote` writes it. A
+  confirmation of more holds for less, never the other way round, so a new setting that makes a
+  model receive more goes into the fingerprint and into the summary (`cli._sent_to`) together. Every
+  remote client is built by `remote.client` with `remote.consent_guard`, which reads the config from
+  disk before each `POST`: that is what stops a running pass on `models local`. Content therefore
+  goes by `POST` only. The fingerprint is not proof of a human either: anything that can edit the
+  config can write it.
 - Every edit of `config.toml` is a read-modify-write under `config.ConfigLock` (a blocking flock
   on `config.lock` next to the file, held for milliseconds): the CLI goes through
   `config.update(paths, change)` or takes the lock explicitly inside its `SyncLock`, and
@@ -163,7 +177,8 @@ Module rules live in `.claude/rules/` and load when Claude reads a file they cov
 - `schema-migrations.md`: how `db.MIGRATIONS` is numbered, decided and appended
 - `units-and-indexing.md`: the `indexed` flag, `RECIPE_VERSION` and re-cuts, media extraction,
   reactions, `joined_to_thread`, window cutting
-- `models.md`: loading the embedder and reranker from the Hugging Face cache
+- `models.md`: loading the local models from the Hugging Face cache, remote models, the bulk and
+  query embedders and the parity check
 - `readers-links-mcp.md`: display links, `MessageView`, the `mcp` version pin and `FastMCP` setup
 - `research.md`: `research.db`, discovery, pins, grants, approvals, runs and candidates
 - `tests.md`: shared fixtures, `FakeClient` and the test corpora
@@ -188,7 +203,10 @@ Module rules live in `.claude/rules/` and load when Claude reads a file they cov
 
 `grepogram/`: `paths` (file locations, `FileLock`), `config` (TOML and `TEMPLATE`), `models`
 (dataclasses and the shared `Literal`s: `ChatType`, `UnitKind`, `MediaKind`, `SearchMode`,
-`LinkKind` and the research ones; the research row types too), `db` (schema, migrations,
+`LinkKind`, the model providers and the research ones; the research row types too), `remote` (what
+remote models share: the HTTP client, retry budgets, errors, `is_private_host`, the consent
+fingerprint and guard; it imports nothing of grepogram's at module level, since `config` imports
+it), `db` (schema, migrations,
 accessors), `tg` (per-account clients and sessions, auth errors, sign-in), `dialogs` (folders,
 fuzzy matching), `sources` (targets, resolution, coverage, status), `accounts` (who each
 signed-in account is — `signed_in_user`, `check_account`, `ask_account` — how a report names an
@@ -198,9 +216,10 @@ it, and takes a budget as its own `Budget` protocol for that reason), `sync` (fe
 lock, budget, the per-account queues, the deletion sweep and the link recapture pass,
 `joined_to_thread`),
 `units` (windows, threads, posts, incremental rebuild, `RECIPE_VERSION`), `stem` (tokenizer,
-Snowball, FTS query), `index` (FTS and vec maintenance, KNN), `embed` and `rerank` (protocols,
-fakes, bge models), `extract` (the extractor registry: PDF, DOCX, macOS Vision OCR), `media` (the
-bounded extraction pass), `tdesktop` (Telegram Desktop export parsing),
+Snowball, FTS query), `index` (FTS and vec maintenance, KNN, the query parity check), `embed` and
+`rerank` (protocols, fakes, the bge models, the remote ones, `OnnxEmbedder`), `extract` (the
+extractor registry: PDF, DOCX, macOS Vision or Azure OCR), `media` (the bounded extraction pass),
+`tdesktop` (Telegram Desktop export parsing),
 `search_eval` (a developer's eval of rerankers and query embedders over the real index,
 `python -m grepogram.search_eval run|compare`; no CLI command, no plugin surface), `links` (deep links), `leads` (normalizing a Telegram link or mention to a target, and the
 text fallback for rows whose links were never read), `filters` (chat specs, dates,
@@ -215,7 +234,7 @@ search), `searching` (global search), `discovery` (the whole discover call), `ap
 and `documents` (the JSON documents the CLI and the tools share); a test patches a function in
 the module that looks it up, e.g. `research.discovery.discover_offline`), `cli` (typer app: `search` and the `thread` / `context` readers beside
 `sources`, `accounts`, `auth`, `sync`, `extract`, `embed`, `import`, `prune-deleted`,
-`recapture-links`, `leave`,
+`recapture-links`, `leave`, `models`,
 `research`, `config`), `mcp` (FastMCP server with eighteen tools: the readers, `sync`, the
 source tools, a read-only `accounts` and nine `research_*`). The CLI and the MCP server offer
 the same readers, and `--json` prints the document the matching tool returns. Some commands are
@@ -223,7 +242,8 @@ the same readers, and `--json` prints the document the matching tool returns. So
 history, `extract` and `recapture-links` are long flood-exposed network passes, `import` reads a
 directory the server
 cannot see, `auth` and `accounts rm` sign accounts in and out, `leave` is the one command that
-changes an account on Telegram, and `research unexclude` lifts the user's own decision.
+changes an account on Telegram, `models` decides what may leave the machine for a remote model, and
+`research unexclude` lifts the user's own decision.
 
 `plugin/` is the Claude Code plugin, listed by the root `.claude-plugin/marketplace.json`:
 `.claude-plugin/plugin.json` (manifest, whose version tracks `__version__`, and the icon PNG),
@@ -236,12 +256,13 @@ checked by `tests/test_plugin.py`:
   their `allowed-tools` name against the real Typer app, so a renamed command or flag fails the
   suite;
 - `allowed-tools` pre-allow only commands that change nothing (`READ_ONLY` in the test): never
-  `research approve`, `run` or `exclude`, `accounts rm`, `leave`, `sources add`, a config edit,
-  an install or the MCP registration. The hook is a second layer, not the gate: a hook that fails
-  or times out does not block;
+  `research approve`, `run` or `exclude`, `accounts rm`, `leave`, `models remote` or `local`,
+  `sources add`, a config edit, an install or the MCP registration. The hook is a second layer, not
+  the gate: a hook that fails or times out does not block;
 - the hook is one self-contained `/bin/bash` 3.2 script: no sourcing, no heredocs, no installers,
   nothing on stdout but the hook's JSON decision. It asks for a permission prompt on every
-  `research approve`, `accounts rm` and `leave` call — the summary-printing first call too, since
+  `research approve`, `accounts rm`, `leave` and `models remote` call — the summary-printing first
+  call too, since
   its `command` field already holds `--confirm <token>` and piping it to `sh` would otherwise
   confirm unseen — and on any `grepogram … --confirm`, in any case, and never under-asks on an
   honest call; a regex cannot stop deliberate obfuscation, so it is defence in depth.

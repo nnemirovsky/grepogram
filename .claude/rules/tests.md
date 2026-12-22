@@ -55,6 +55,10 @@ paths:
 - Model-layer tests (`tests/test_embed.py`, `tests/test_rerank.py`) inject stub modules with
   `monkeypatch.setitem(sys.modules, "torch", …)` and `"sentence_transformers"` (`None` simulates
   an `ImportError`), so they pass without the `dense` extra.
+- Remote models are tested through `httpx.MockTransport` (the `transport` argument of each class)
+  with sample answers in `tests/fixtures/remote/`. They were written from public docs, not
+  captured from a live service. `fakes.FailingEmbedder` and `fakes.RefusingReranker` stand in for an
+  endpoint that fails during a call.
 - `@pytest.mark.slow` tests load the real models and are excluded by default.
 - Little Snitch on this Mac holds outbound connections from Python until a human answers, so an
   in-process Hugging Face download hangs unattended. Fetch the model files with `curl` into the

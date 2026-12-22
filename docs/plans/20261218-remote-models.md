@@ -594,19 +594,25 @@ claim to catch it. Unmeasured: an x86 CPU, a fine-tune of `bge-m3`, the real ind
 
 ### Task 13: [Final] Update documentation
 
-- [ ] README.md: remote models (providers, `models remote`, what is sent, `extract
+**Files:**
+- Modify: `README.md`, `PRIVACY.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `.claude/rules/models.md`,
+  `.claude/rules/tests.md`, `.github/ISSUE_TEMPLATE/bug_report.md`
+
+- [x] README.md: remote models (providers, `models remote`, what is sent, `extract
   --retry-failed` after enabling OCR), and the bulk-in-the-cloud / queries-local setup with the
   ONNX extra and the parity check
-- [ ] PRIVACY.md: what each remote model receives, that it is off until confirmed, that the
+- [x] PRIVACY.md: what each remote model receives, that it is off until confirmed, that the
   confirmation is bound to the endpoint URL and model, that the fingerprint is not proof of a
   human, and that the provider's retention terms apply
-- [ ] CLAUDE.md: `remote.py` in Layout, `models remote` in the consent rule's command list, the
+- [x] CLAUDE.md: `remote.py` in Layout, `models remote` in the consent rule's command list, the
   fingerprint rule, `models` among the CLI-only commands; `.claude/rules/models.md` (remote
   loaders, no network at load, use-time degrade sites, bulk vs query embedder, the parity
   check)
-- [ ] README.md and PRIVACY.md say that `models local` or a changed endpoint or model also stops
+- [x] README.md and PRIVACY.md say that `models local` or a changed endpoint or model also stops
   a running pass before its next request
-- [ ] move this plan to `docs/plans/completed/`
+- [x] ➕ CONTRIBUTING.md: the `onnx` extra, `httpx.MockTransport`, the consent rule for remote
+  models, and where the search eval is described (README, under Rerankers)
+- [x] move this plan to `docs/plans/completed/` (done at the end of the run)
 
 ## Post-Completion
 
